@@ -8,6 +8,9 @@
 
 set -euo pipefail
 
-cargo build --release --target wasm32-wasip1 -p fishrod-web
+# Vector instructions, which every current browser has, speed up the
+# evaluation network several times.
+RUSTFLAGS="-C target-feature=+simd128" \
+    cargo build --release --target wasm32-wasip1 -p fishrod-web
 cp target/wasm32-wasip1/release/fishrod_web.wasm web/www/fishrod.wasm
 echo "web/www/fishrod.wasm: $(wc -c < web/www/fishrod.wasm) bytes"
