@@ -78,6 +78,17 @@ pub struct Position {
     /// Zobrist key of everything above except the move counters (see the
     /// `zobrist` module). Placing and removing pieces keep it up to date.
     pub(super) key: u64,
+    /// The parts of the key that come from the pawns, from white's other
+    /// pieces and from black's.
+    pub(super) part_keys: [u64; 3],
+}
+
+/// Index into `Position::part_keys` for a piece.
+pub(super) const fn part_index(piece: Piece) -> usize {
+    match piece.piece_type() {
+        PieceType::Pawn => 0,
+        _ => 1 + piece.color().index(),
+    }
 }
 
 impl Position {
@@ -96,6 +107,7 @@ impl Position {
             halfmove_clock: 0,
             fullmove_number: 1,
             key: 0,
+            part_keys: [0; 3],
         }
     }
 
@@ -174,6 +186,28 @@ impl Position {
             | (rook_attacks(sq, occupied) & rooks_queens)
     }
 
+    /// The squares that pieces of `color` attack, its own pieces' squares
+    /// included where they are defended.
+    pub fn attacked_by(&self, color: Color) -> Bitboard {
+        let occupied = self.occupied();
+        let pawns = self.pieces_of(color, PieceType::Pawn);
+        let queens = self.pieces_of(color, PieceType::Queen);
+        let mut attacked = match color {
+            Color::White => pawns.north_west() | pawns.north_east(),
+            Color::Black => pawns.south_west() | pawns.south_east(),
+        };
+        for sq in self.pieces_of(color, PieceType::Knight) {
+            attacked |= knight_attacks(sq);
+        }
+        for sq in self.pieces_of(color, PieceType::Bishop) | queens {
+            attacked |= bishop_attacks(sq, occupied);
+        }
+        for sq in self.pieces_of(color, PieceType::Rook) | queens {
+            attacked |= rook_attacks(sq, occupied);
+        }
+        attacked | king_attacks(self.king_square(color))
+    }
+
     /// The enemy pieces giving check to the side to move.
     pub fn checkers(&self) -> Bitboard {
         let us = self.side_to_move;
@@ -201,7 +235,9 @@ impl Position {
         self.board[sq.index()] = Some(piece);
         self.by_type[piece.piece_type().index()] |= bit;
         self.by_color[piece.color().index()] |= bit;
-        self.key ^= piece_key(piece, sq);
+        let key = piece_key(piece, sq);
+        self.key ^= key;
+        self.part_keys[part_index(piece)] ^= key;
     }
 
     /// Takes the piece off `sq`, which must hold one, and returns it.
@@ -212,7 +248,9 @@ impl Position {
         let bit = Bitboard::from_square(sq);
         self.by_type[piece.piece_type().index()] ^= bit;
         self.by_color[piece.color().index()] ^= bit;
-        self.key ^= piece_key(piece, sq);
+        let key = piece_key(piece, sq);
+        self.key ^= key;
+        self.part_keys[part_index(piece)] ^= key;
         piece
     }
 
@@ -339,6 +377,19 @@ mod tests {
             Bitboard::from_square(Square::D5)
         );
         assert!(pos.checkers().is_empty());
+    }
+
+    #[test]
+    fn attacked_squares_agree_with_the_attackers_of_each() {
+        for pos in crate::bench::positions() {
+            for color in Color::ALL {
+                let attacked = pos.attacked_by(color);
+                for sq in Square::all() {
+                    let attackers = pos.attackers_to(sq, pos.occupied()) & pos.occupied_by(color);
+                    assert_eq!(attacked.contains(sq), !attackers.is_empty(), "{sq} {pos:?}");
+                }
+            }
+        }
     }
 
     #[test]

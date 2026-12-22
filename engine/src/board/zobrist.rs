@@ -96,6 +96,16 @@ impl Position {
         self.key
     }
 
+    /// A key of the pawns alone: equal for positions with the same pawns.
+    pub fn pawn_key(&self) -> u64 {
+        self.part_keys[0]
+    }
+
+    /// A key of the pieces of `color` other than pawns.
+    pub fn pieces_key(&self, color: Color) -> u64 {
+        self.part_keys[1 + color.index()]
+    }
+
     /// Computes the key from scratch. Slow; used when a position is set up
     /// and to check the incrementally updated key.
     pub fn compute_key(&self) -> u64 {
@@ -119,12 +129,20 @@ impl Position {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::position::part_index;
     use crate::movegen::legal_moves;
     use crate::types::{Move, MoveKind};
 
     /// Checks the incremental key against a fresh one at every node of the move tree.
     fn check_tree(pos: &Position, depth: u32) {
         assert_eq!(pos.key(), pos.compute_key(), "{pos:?}");
+        let mut parts = [0; 3];
+        for sq in Square::all() {
+            if let Some(piece) = pos.piece_on(sq) {
+                parts[part_index(piece)] ^= piece_key(piece, sq);
+            }
+        }
+        assert_eq!(pos.part_keys, parts, "{pos:?}");
         if depth > 0 {
             for &mv in &legal_moves(pos) {
                 check_tree(&pos.make_move(mv), depth - 1);
