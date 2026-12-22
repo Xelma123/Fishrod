@@ -19,6 +19,10 @@
 # variables:
 #
 #   TC            time control (default 8+0.08)
+#   NODES         search exactly this many nodes per move instead of using
+#                 the clock. Many times faster and unaffected by other work
+#                 on the machine, but blind to changes in speed: good for
+#                 sorting out ideas, not for a final verdict
 #   CONCURRENCY   games played at the same time (default 4)
 #   BOOK          opening book (default tools/openings/random-8ply.epd)
 #   ROUNDS        most game pairs to play (default 20000)
@@ -43,6 +47,12 @@ elo0=${4:-0}
 elo1=${5:-10}
 
 tc=${TC:-8+0.08}
+limit=()
+if [ -n "${NODES:-}" ]; then
+    # The clock is only there to stop a build that ignores the node limit.
+    tc=60+0.6
+    limit=(nodes="$NODES")
+fi
 concurrency=${CONCURRENCY:-4}
 book=${BOOK:-tools/openings/random-8ply.epd}
 rounds=${ROUNDS:-20000}
@@ -71,7 +81,7 @@ rm -f "$pgn"
 "$fastchess" \
     -engine cmd="$(engine_path "$new")" name=new \
     -engine cmd="$(engine_path "$base")" name=base \
-    -each tc="$tc" option.Hash=16 option.Threads=1 "option.Think Time=0" option.Variety=0 \
+    -each tc="$tc" "${limit[@]}" option.Hash=16 option.Threads=1 "option.Think Time=0" option.Variety=0 \
     -openings file="$book" format=epd order=random \
     -rounds "$rounds" -games 2 -repeat -concurrency "$concurrency" \
     -sprt elo0="$elo0" elo1="$elo1" alpha=0.05 beta=0.05 \
