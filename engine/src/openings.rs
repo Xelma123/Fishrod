@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 use crate::board::Position;
 use crate::movegen::legal_moves;
 use crate::rng::Rng;
-use crate::search::{Limits, TranspositionTable, search};
+use crate::search::{Limits, SearchState, TranspositionTable, search};
 
 /// Random half-moves played from the starting position.
 pub const PLIES: usize = 8;
@@ -31,6 +31,7 @@ pub struct Openings {
     /// Keys of the positions already looked at, kept or not.
     seen: HashSet<u64>,
     tt: TranspositionTable,
+    state: SearchState,
 }
 
 /// Opening positions for the given seed, with the balance of each one
@@ -42,6 +43,7 @@ pub fn openings(seed: u64, depth: u32) -> Openings {
         depth,
         seen: HashSet::new(),
         tt: TranspositionTable::new(1).expect("a 1 MiB hash table fits in memory"),
+        state: SearchState::new(),
     }
 }
 
@@ -50,9 +52,9 @@ impl Iterator for Openings {
 
     fn next(&mut self) -> Option<Position> {
         loop {
-            if let Some(pos) = random_line(&mut self.rng)
+            if let Some(pos) = random_line(&mut self.rng, PLIES)
                 && self.seen.insert(pos.key())
-                && is_balanced(&pos, self.depth, &self.tt)
+                && is_balanced(&pos, self.depth, &self.tt, &mut self.state)
             {
                 return Some(pos);
             }
@@ -60,11 +62,11 @@ impl Iterator for Openings {
     }
 }
 
-/// The starting position after `PLIES` random legal moves. `None` if the game
+/// The starting position after `plies` random legal moves. `None` if the game
 /// ended on the way, or if the side to move ends up in check or without moves.
-fn random_line(rng: &mut Rng) -> Option<Position> {
+pub(crate) fn random_line(rng: &mut Rng, plies: usize) -> Option<Position> {
     let mut pos = Position::startpos();
-    for _ in 0..PLIES {
+    for _ in 0..plies {
         let moves = legal_moves(&pos);
         if moves.is_empty() {
             return None;
@@ -76,14 +78,21 @@ fn random_line(rng: &mut Rng) -> Option<Position> {
 }
 
 /// Whether a search to `depth` scores the position close to level. The
-/// table is emptied first, so the verdict depends on the position alone.
-fn is_balanced(pos: &Position, depth: u32, tt: &TranspositionTable) -> bool {
+/// search starts afresh, so the verdict depends on the position alone.
+fn is_balanced(
+    pos: &Position,
+    depth: u32,
+    tt: &TranspositionTable,
+    state: &mut SearchState,
+) -> bool {
     let limits = Limits {
         depth: Some(depth),
         ..Limits::default()
     };
     tt.clear();
-    let outcome = search(pos, &[], limits, tt, &AtomicBool::new(false), |_| {});
+    state.clear();
+    let never_stop = AtomicBool::new(false);
+    let outcome = search(pos, &[], limits, tt, state, &never_stop, |_| {});
     outcome.score.abs() <= MAX_SCORE
 }
 

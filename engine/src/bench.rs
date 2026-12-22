@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::board::Position;
-use crate::search::{Limits, Outcome, TranspositionTable, search};
+use crate::search::{Limits, Outcome, SearchState, TranspositionTable, search};
 use crate::uci::parse_move;
 
 /// The depth `fishrod bench` uses when none is given: a few seconds in a
@@ -109,16 +109,18 @@ pub fn run(depth: u32, mut report: impl FnMut(usize, &Position, &Outcome)) -> Su
         ..Limits::default()
     };
     let tt = TranspositionTable::new(HASH_MB).expect("the bench hash table fits in memory");
+    let mut state = SearchState::new();
     let never_stop = AtomicBool::new(false);
     let mut nodes = 0;
     // Only the searches are timed, not the clearing of the table between
     // them, so that the speed measured is the search's own.
     let mut time = Duration::ZERO;
     for (index, pos) in positions().iter().enumerate() {
-        // An empty table makes each count independent of the positions before.
+        // Starting afresh makes each count independent of the positions before.
         tt.clear();
+        state.clear();
         let start = Instant::now();
-        let outcome = search(pos, &[], limits, &tt, &never_stop, |_| {});
+        let outcome = search(pos, &[], limits, &tt, &mut state, &never_stop, |_| {});
         time += start.elapsed();
         nodes += outcome.nodes;
         report(index, pos, &outcome);

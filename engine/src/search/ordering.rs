@@ -2,76 +2,32 @@
 //! so moves are tried in order of promise: the move an earlier search found
 //! best here, then the captures and promotions that lose no material, then
 //! the killer moves, then the other quiet moves by their history, and last
-//! the captures that lose material once the opponent takes back.
-//!
-//! Killers and history are learned during the search. A quiet move that
-//! refuted the opponent's move in one position often refutes it in the
-//! positions next to it in the tree too: the killer moves are the last two
-//! such moves at each ply. The history keeps a score for every move by its
-//! squares, raised whenever the move causes a cutoff and lowered whenever it
-//! is tried in vain before another move does.
+//! the captures that lose material once the opponent takes back. What the
+//! search has learned about moves comes from the `history` module.
 
+use super::history::{Context, History, Killers};
 use super::see::loses_no_material;
 use crate::board::Position;
-use crate::types::{Color, Move, MoveKind, MoveList, PieceType};
+use crate::types::{Move, MoveKind, MoveList, PieceType};
 
 /// Ordering score of the move an earlier search found best here.
 const FIRST_MOVE_SCORE: i32 = 1_000_000;
 /// Base ordering score of captures and promotions.
-const TACTICAL_SCORE: i32 = 100_000;
+const TACTICAL_SCORE: i32 = 200_000;
 /// Base ordering score of captures and promotions that lose material: below
 /// every quiet move.
-const LOSING_TACTICAL_SCORE: i32 = -100_000;
+const LOSING_TACTICAL_SCORE: i32 = -200_000;
 /// Ordering score of the second killer move; the first scores one more.
-const KILLER_SCORE: i32 = 50_000;
+/// Above every history score.
+const KILLER_SCORE: i32 = 100_000;
 /// Rough piece values used only for ordering, pawn to king.
 const ORDER_VALUE: [i32; 6] = [1, 3, 3, 5, 9, 0];
 
-/// History scores stay within `-MAX_HISTORY..=MAX_HISTORY`, below the
-/// killers' ordering score.
-pub(super) const MAX_HISTORY: i32 = 16_384;
-
-/// The killer moves of one ply, most recent first. `Move::NULL` marks an
-/// empty slot: it never matches a legal move.
-pub(super) type Killers = [Move; 2];
-
-/// Records `mv` as the newest killer move.
-pub(super) fn add_killer(killers: &mut Killers, mv: Move) {
-    if killers[0] != mv {
-        killers[1] = killers[0];
-        killers[0] = mv;
-    }
-}
-
-/// A score for every quiet move, by side to move and squares.
-pub(super) struct History {
-    scores: Box<[[[i32; 64]; 64]; 2]>,
-}
-
-impl History {
-    pub(super) fn new() -> History {
-        History {
-            scores: Box::new([[[0; 64]; 64]; 2]),
-        }
-    }
-
-    pub(super) fn get(&self, side: Color, mv: Move) -> i32 {
-        self.scores[side.index()][mv.from().index()][mv.to().index()]
-    }
-
-    /// Adds `bonus` (negative for a penalty) to the move's score. The step
-    /// shrinks as the score nears its bound, so scores never leave it and
-    /// recent results weigh more than old ones.
-    pub(super) fn update(&mut self, side: Color, mv: Move, bonus: i32) {
-        let bonus = bonus.clamp(-MAX_HISTORY, MAX_HISTORY);
-        let score = &mut self.scores[side.index()][mv.from().index()][mv.to().index()];
-        *score += bonus - *score * bonus.abs() / MAX_HISTORY;
-    }
-}
-
-/// The history bonus for a cutoff at `depth`: deeper cutoffs say more.
-pub(super) fn history_bonus(depth: i32) -> i32 {
-    (16 * depth * depth).min(2048)
+/// What the ordering goes by, besides the position.
+pub(super) struct Orderer<'a> {
+    pub(super) killers: &'a Killers,
+    pub(super) history: &'a History,
+    pub(super) context: &'a Context,
 }
 
 /// The moves of a position, handed out best first. Each call to `next`
@@ -91,10 +47,13 @@ impl OrderedMoves {
         pos: &Position,
         moves: MoveList,
         first_move: Option<Move>,
-        killers: &Killers,
-        history: &History,
+        orderer: &Orderer,
     ) -> OrderedMoves {
-        let side = pos.side_to_move();
+        let Orderer {
+            killers,
+            history,
+            context,
+        } = *orderer;
         let mut scores = [0; MoveList::CAPACITY];
         for (score, &mv) in scores.iter_mut().zip(moves.iter()) {
             *score = if Some(mv) == first_move {
@@ -110,7 +69,7 @@ impl OrderedMoves {
             } else if mv == killers[1] {
                 KILLER_SCORE
             } else {
-                history.get(side, mv)
+                history.quiet(pos, mv, context)
             };
         }
         OrderedMoves {
@@ -186,6 +145,7 @@ pub(super) fn tactical_score(pos: &Position, mv: Move) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::history::NO_KILLERS;
     use super::*;
     use crate::movegen::legal_moves;
     use crate::types::Square;
@@ -195,57 +155,15 @@ mod tests {
     }
 
     #[test]
-    fn history_scores_stay_bounded() {
-        let mut history = History::new();
-        let mv = quiet(Square::G1, Square::F3);
-        for _ in 0..1000 {
-            history.update(Color::White, mv, history_bonus(20));
-        }
-        let high = history.get(Color::White, mv);
-        assert!(
-            (MAX_HISTORY * 9 / 10..=MAX_HISTORY).contains(&high),
-            "{high}"
-        );
-        // The other side's score for the same squares is separate.
-        assert_eq!(history.get(Color::Black, mv), 0);
-        for _ in 0..1000 {
-            history.update(Color::White, mv, -history_bonus(20));
-        }
-        let low = history.get(Color::White, mv);
-        assert!(
-            (-MAX_HISTORY..=-MAX_HISTORY * 9 / 10).contains(&low),
-            "{low}"
-        );
-    }
-
-    #[test]
-    fn killers_keep_the_two_latest_distinct_moves() {
-        let mut killers = [Move::NULL; 2];
-        let (a, b, c) = (
-            quiet(Square::A2, Square::A3),
-            quiet(Square::B2, Square::B3),
-            quiet(Square::C2, Square::C3),
-        );
-        add_killer(&mut killers, a);
-        add_killer(&mut killers, a);
-        assert_eq!(killers, [a, Move::NULL]);
-        add_killer(&mut killers, b);
-        add_killer(&mut killers, c);
-        assert_eq!(killers, [c, b]);
-    }
-
-    #[test]
     fn captures_that_lose_material_come_last() {
         // Qxd6 loses the queen to cxd6: every quiet move comes before it.
         let pos = Position::from_fen("4k3/2p5/3p4/8/8/8/8/3QK3 w - - 0 1").unwrap();
-        let order: Vec<Move> = OrderedMoves::new(
-            &pos,
-            legal_moves(&pos),
-            None,
-            &[Move::NULL; 2],
-            &History::new(),
-        )
-        .collect();
+        let orderer = Orderer {
+            killers: &NO_KILLERS,
+            history: &History::new(),
+            context: &Context::NONE,
+        };
+        let order: Vec<Move> = OrderedMoves::new(&pos, legal_moves(&pos), None, &orderer).collect();
         assert_eq!(order.last(), Some(&quiet(Square::D1, Square::D6)));
     }
 
@@ -258,18 +176,17 @@ mod tests {
         let killer = quiet(Square::G1, Square::F3);
         let mut history = History::new();
         let favourite = quiet(Square::D1, Square::H5);
-        history.update(Color::White, favourite, 500);
+        history.update_quiet(&pos, favourite, &Context::NONE, 500);
         let disliked = quiet(Square::D1, Square::D2);
-        history.update(Color::White, disliked, -500);
+        history.update_quiet(&pos, disliked, &Context::NONE, -500);
+        let orderer = Orderer {
+            killers: &[killer, Move::NULL],
+            history: &history,
+            context: &Context::NONE,
+        };
 
-        let order: Vec<Move> = OrderedMoves::new(
-            &pos,
-            moves.clone(),
-            Some(first),
-            &[killer, Move::NULL],
-            &history,
-        )
-        .collect();
+        let order: Vec<Move> =
+            OrderedMoves::new(&pos, moves.clone(), Some(first), &orderer).collect();
         assert_eq!(order.len(), moves.len());
         assert_eq!(order[0], first);
         assert_eq!(order[1], quiet(Square::E4, Square::D5));

@@ -7,12 +7,18 @@
 
 pub mod bench;
 pub mod board;
+pub mod datagen;
+pub mod endgame;
 pub mod eval;
 pub mod movegen;
+pub mod nnue;
 pub mod notation;
 pub mod openings;
 pub mod play;
 pub mod search;
+pub mod selfplay;
+#[cfg(feature = "tune")]
+pub mod tune;
 pub mod types;
 pub mod uci;
 

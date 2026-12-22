@@ -8,11 +8,11 @@
 //! likely, so that weak settings make plain mistakes now and then, much as
 //! people do.
 //!
-//! The tables come from matches against Stockfish's strength-limited mode,
-//! which is calibrated to the CCRL 40/4 rating list, so the settings are
-//! engine ratings, not human ones. Settings from 1300 up were measured
-//! against it directly; weaker ones, below its range, through matches with
-//! the measured settings, and are rougher.
+//! The settings are ratings on the scale of the CCRL 40/4 list, so engine
+//! ratings, not human ones. Version 0.1.0 was measured against Stockfish's
+//! strength-limited mode, which is calibrated to that list; the tables here
+//! come from matches against version 0.1.0 at its various settings. Settings
+//! below 1300 were beyond Stockfish's range and are rougher.
 
 use crate::rng::Rng;
 use crate::types::Move;
@@ -20,16 +20,14 @@ use crate::types::Move;
 /// Measured strengths of node-limited searches: (Elo, nodes per move), in
 /// increasing order. Between two points the budget is interpolated on a log
 /// scale, since each doubling of the budget adds about the same strength.
-const NODE_BUDGETS: [(u32, u64); 9] = [
-    (1020, 100),
-    (1090, 300),
-    (1310, 1_000),
-    (1500, 3_000),
-    (1660, 10_000),
-    (1850, 30_000),
-    (2000, 100_000),
-    (2120, 300_000),
-    (2340, 1_000_000),
+const NODE_BUDGETS: [(u32, u64); 7] = [
+    (1370, 100),
+    (1480, 300),
+    (1600, 600),
+    (1720, 1_000),
+    (1960, 2_000),
+    (2110, 3_500),
+    (2390, 10_000),
 ];
 
 /// The setting from which the node budget alone sets the strength.
@@ -38,12 +36,13 @@ const NODES_FROM_ELO: u32 = NODE_BUDGETS[0].0;
 /// Below `NODES_FROM_ELO`: how far below the best score a move may fall and
 /// still be played, in centipawns, at (Elo, margin) points in increasing
 /// order, interpolated linearly in between.
-const MARGINS: [(u32, i32); 6] = [
-    (500, 220),
-    (550, 200),
-    (750, 100),
-    (800, 50),
-    (860, 25),
+const MARGINS: [(u32, i32); 7] = [
+    (500, 270),
+    (650, 215),
+    (745, 150),
+    (910, 100),
+    (1190, 50),
+    (1340, 25),
     (NODES_FROM_ELO, 0),
 ];
 
@@ -56,10 +55,25 @@ pub(crate) struct Strength {
 impl Strength {
     pub(crate) const MIN_ELO: u32 = 500;
     pub(crate) const MAX_ELO: u32 = 2300;
+    /// For measuring what a budget and a margin are worth, `tune` builds also
+    /// take settings from `SPELLED_OUT` up, which give both directly: the
+    /// margin in the last three digits and the nodes in front of them.
+    #[cfg(feature = "tune")]
+    const SPELLED_OUT: u32 = 100_000;
+    /// The largest setting that is accepted.
+    pub(crate) const LARGEST_SETTING: u32 = if cfg!(feature = "tune") {
+        u32::MAX
+    } else {
+        Self::MAX_ELO
+    };
     pub(crate) const DEFAULT_ELO: u32 = 1500;
 
     /// The strength for `elo`, brought into the supported range.
     pub(crate) fn new(elo: u32) -> Strength {
+        #[cfg(feature = "tune")]
+        if elo >= Self::SPELLED_OUT {
+            return Strength { elo };
+        }
         Strength {
             elo: elo.clamp(Self::MIN_ELO, Self::MAX_ELO),
         }
@@ -67,6 +81,10 @@ impl Strength {
 
     /// How many nodes a move may search.
     pub(crate) fn nodes(self) -> u64 {
+        #[cfg(feature = "tune")]
+        if self.elo >= Self::SPELLED_OUT {
+            return u64::from(self.elo / 1000);
+        }
         let Some(i) = NODE_BUDGETS.windows(2).position(|w| self.elo <= w[1].0) else {
             return NODE_BUDGETS[NODE_BUDGETS.len() - 1].1;
         };
@@ -82,6 +100,10 @@ impl Strength {
     /// How far below the best score a move may fall and still be played, in
     /// centipawns; 0 from `NODES_FROM_ELO` up, where the best move is played.
     pub(crate) fn margin(self) -> i32 {
+        #[cfg(feature = "tune")]
+        if self.elo >= Self::SPELLED_OUT {
+            return (self.elo % 1000) as i32;
+        }
         let Some(i) = MARGINS.windows(2).position(|w| self.elo <= w[1].0) else {
             return 0;
         };
@@ -123,32 +145,30 @@ mod tests {
     fn the_budget_follows_the_measurements() {
         let nodes = |elo| Strength::new(elo).nodes();
         // At the measured points, the measured budgets.
-        assert_eq!(nodes(1020), 100);
-        assert_eq!(nodes(1310), 1_000);
-        assert_eq!(nodes(1500), 3_000);
-        assert_eq!(nodes(2000), 100_000);
+        assert_eq!(nodes(1370), 100);
+        assert_eq!(nodes(1480), 300);
+        assert_eq!(nodes(1720), 1_000);
+        assert_eq!(nodes(1960), 2_000);
         // Halfway between two points, the geometric mean.
-        assert_eq!(nodes(1580), 5_477);
+        assert_eq!(nodes(1840), 1_414);
         // The weakest settings keep the smallest budget; the strongest stays
         // below the last point.
         assert_eq!(nodes(Strength::MIN_ELO), 100);
-        assert!((300_000..1_000_000).contains(&nodes(Strength::MAX_ELO)));
+        assert!((3_500..10_000).contains(&nodes(2300)));
         // More Elo never means fewer nodes.
-        let budgets: Vec<u64> = (Strength::MIN_ELO..=Strength::MAX_ELO).map(nodes).collect();
+        let budgets: Vec<u64> = (Strength::MIN_ELO..=2300).map(nodes).collect();
         assert!(budgets.windows(2).all(|w| w[0] <= w[1]));
     }
 
     #[test]
     fn only_weak_settings_draw_their_moves() {
         let margin = |elo| Strength::new(elo).margin();
-        assert_eq!(margin(Strength::MIN_ELO), 220);
-        assert_eq!(margin(650), 150);
-        assert_eq!(margin(830), 38);
+        assert_eq!(margin(Strength::MIN_ELO), 270);
+        assert_eq!(margin(745), 150);
+        assert_eq!(margin(1050), 75);
         assert_eq!(margin(NODES_FROM_ELO), 0);
-        assert_eq!(margin(Strength::MAX_ELO), 0);
-        let margins: Vec<i32> = (Strength::MIN_ELO..=Strength::MAX_ELO)
-            .map(margin)
-            .collect();
+        assert_eq!(margin(2300), 0);
+        let margins: Vec<i32> = (Strength::MIN_ELO..=2300).map(margin).collect();
         assert!(margins.windows(2).all(|w| w[0] >= w[1]));
         // Out-of-range values are brought into the range.
         assert_eq!(Strength::new(0), Strength::new(Strength::MIN_ELO));

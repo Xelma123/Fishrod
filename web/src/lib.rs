@@ -27,7 +27,7 @@
 #![deny(unsafe_code)]
 
 use std::sync::atomic::AtomicBool;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use fishrod::bench;
@@ -35,7 +35,7 @@ use fishrod::board::Position;
 use fishrod::movegen::legal_moves;
 use fishrod::notation::san;
 use fishrod::play::{Style, think_limits};
-use fishrod::search::{TranspositionTable, insufficient_material, mate_in, search};
+use fishrod::search::{SearchState, TranspositionTable, insufficient_material, mate_in, search};
 use fishrod::types::Color;
 use fishrod::uci::parse_move;
 
@@ -49,6 +49,11 @@ static BUFFER: Mutex<[u8; BUFFER_SIZE]> = Mutex::new([0; BUFFER_SIZE]);
 /// Kept from one move to the next for the whole game, like the UCI version's.
 static TABLE: LazyLock<TranspositionTable> =
     LazyLock::new(|| TranspositionTable::new(16).expect("a 16 MiB hash table fits in memory"));
+static STATE: LazyLock<Mutex<SearchState>> = LazyLock::new(|| Mutex::new(SearchState::new()));
+
+fn search_state() -> MutexGuard<'static, SearchState> {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The address of the shared buffer in the module's memory.
 #[allow(unsafe_code)]
@@ -107,6 +112,7 @@ fn run(command: &str) -> Result<String, String> {
         }
         Some("newgame") => {
             TABLE.clear();
+            search_state().clear();
             Ok("ok".to_string())
         }
         Some("bench") => {
@@ -203,6 +209,7 @@ impl Game {
             &self.history,
             plan.limits,
             &TABLE,
+            &mut search_state(),
             &AtomicBool::new(false),
             |_| {},
         );

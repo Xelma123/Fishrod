@@ -3,3 +3,7 @@ name = "fishrod"
 version.workspace = true
 edition.workspace = true
 publish = false
+
+[features]
+# Adds the `tune` command, which tunes the search's numbers by self-play.
+tune = []

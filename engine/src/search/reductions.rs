@@ -4,39 +4,34 @@
 //! With good move ordering the best move is nearly always among the first
 //! few, so the moves at the back of the list are searched less deeply. The
 //! reduction grows with the depth left and with the move's place in the
-//! list, both logarithmically. The table is computed at compile time, with
-//! a logarithm made of plain arithmetic, so it is the same on every machine
-//! and the bench stays the same everywhere.
+//! list, both logarithmically. The logarithms are computed at compile time
+//! with plain arithmetic and rounded to whole numbers, so they are the same
+//! on every machine and the bench stays the same everywhere.
 
-/// Depths and move indices beyond the table use its last row and column.
+use super::params::Params;
+
+/// Depths and move indices beyond the table use its last entry.
 const SIZE: usize = 64;
 
-/// The reduction for depth `d` and move index `i` is
-/// `BASE + ln(d) * ln(i) / DIVISOR`, rounded down: a common formula, to be
-/// tuned later.
-const BASE: f64 = 0.75;
-const DIVISOR: f64 = 2.25;
+/// 1024 times the natural logarithm of 1 to 63.
+static LOGARITHMS: [i32; SIZE] = logarithms();
 
-static TABLE: [[i32; SIZE]; SIZE] = table();
-
-/// The reduction, in plies, for a move at `index` (0 for the first move
-/// searched) in a node with `depth` plies left.
-pub(super) fn reduction(depth: i32, index: usize) -> i32 {
+/// The reduction, in 1024ths of a ply, for a move at `index` (0 for the
+/// first move searched) in a node with `depth` plies left:
+/// `base + factor * ln(depth) * ln(index)`, a common formula.
+#[inline(always)]
+pub(super) fn reduction(depth: i32, index: usize, params: &Params) -> i32 {
     let depth = (depth.max(0) as usize).min(SIZE - 1);
-    TABLE[depth][index.min(SIZE - 1)]
+    let product = (LOGARITHMS[depth] * LOGARITHMS[index.min(SIZE - 1)]) >> 10;
+    params.lmr_base + ((product * params.lmr_factor) >> 10)
 }
 
-const fn table() -> [[i32; SIZE]; SIZE] {
-    let mut table = [[0; SIZE]; SIZE];
-    let mut depth = 1;
-    while depth < SIZE {
-        let mut index = 1;
-        while index < SIZE {
-            let r = BASE + ln(depth as f64) * ln(index as f64) / DIVISOR;
-            table[depth][index] = r as i32;
-            index += 1;
-        }
-        depth += 1;
+const fn logarithms() -> [i32; SIZE] {
+    let mut table = [0; SIZE];
+    let mut x = 1;
+    while x < SIZE {
+        table[x] = (1024.0 * ln(x as f64) + 0.5) as i32;
+        x += 1;
     }
     table
 }
@@ -83,19 +78,20 @@ mod tests {
 
     #[test]
     fn reductions_grow_with_depth_and_move_index() {
+        let plies = |depth, index| reduction(depth, index, &Params::DEFAULT) >> 10;
         // The first two moves and shallow nodes are never reduced by much.
-        assert_eq!(reduction(10, 0), 0);
-        assert_eq!(reduction(10, 1), 0);
-        assert_eq!(reduction(1, 30), 0);
-        assert_eq!(reduction(3, 2), 1);
+        assert_eq!(plies(10, 0), 0);
+        assert_eq!(plies(10, 1), 0);
+        assert_eq!(plies(1, 30), 0);
         for depth in 1..SIZE as i32 {
             for index in 1..SIZE {
-                assert!(reduction(depth, index) >= reduction(depth - 1, index));
-                assert!(reduction(depth, index) >= reduction(depth, index - 1));
+                assert!(plies(depth, index) >= plies(depth - 1, index));
+                assert!(plies(depth, index) >= plies(depth, index - 1));
             }
         }
+        assert!(plies(20, 30) >= 3);
         // Beyond the table: its edge.
-        assert_eq!(reduction(500, 500), reduction(63, 63));
-        assert!(reduction(63, 63) < 10);
+        assert_eq!(plies(500, 500), plies(63, 63));
+        assert!(plies(63, 63) < 12);
     }
 }

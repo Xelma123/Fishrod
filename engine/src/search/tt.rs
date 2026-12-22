@@ -43,6 +43,29 @@ pub(crate) struct Entry {
     pub(crate) bound: Bound,
 }
 
+impl Entry {
+    /// Whether the score settles a search with this window: it is exact, or
+    /// a bound on the right side of it.
+    pub(crate) fn settles(&self, alpha: i32, beta: i32) -> bool {
+        match self.bound {
+            Bound::Exact => true,
+            Bound::Lower => self.score >= beta,
+            Bound::Upper => self.score <= alpha,
+        }
+    }
+
+    /// Whether the score says more about the position than its static
+    /// evaluation `eval`. Mate scores are left out: they are no evaluations.
+    pub(crate) fn improves(&self, eval: i32) -> bool {
+        self.score.abs() < MATE_BOUND
+            && match self.bound {
+                Bound::Exact => true,
+                Bound::Lower => self.score > eval,
+                Bound::Upper => self.score < eval,
+            }
+    }
+}
+
 /// Entries per bucket.
 const BUCKET_SIZE: usize = 4;
 /// Ages count searches modulo this; an entry stores the age of its search.

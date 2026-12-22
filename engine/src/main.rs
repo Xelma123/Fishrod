@@ -2,19 +2,21 @@
 
 #![deny(unsafe_code)]
 
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fishrod::board::{CastlingSide, Position};
 use fishrod::movegen::{attacks, perft};
 use fishrod::types::{Color, Square};
-use fishrod::{bench, openings};
+use fishrod::{bench, datagen, openings};
 
 const USAGE: &str = "\
 usage: fishrod                      UCI mode, for chess GUIs
        fishrod perft <depth> [<fen>]
        fishrod bench [<depth>]
-       fishrod openings <count> [<seed>]";
+       fishrod openings <count> [<seed>]
+       fishrod datagen <file> <minutes> [<threads> [<nodes> [<seed>]]]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,6 +25,9 @@ fn main() -> ExitCode {
         Some("perft") => run_perft(&args[1..]),
         Some("bench") => run_bench(&args[1..]),
         Some("openings") => run_openings(&args[1..]),
+        Some("datagen") => run_datagen(&args[1..]),
+        #[cfg(feature = "tune")]
+        Some("tune") => run_tune(&args[1..]),
         Some(other) => Err(format!("unknown command '{other}'")),
     };
     match result {
@@ -80,6 +85,86 @@ fn run_openings(args: &[String]) -> Result<(), String> {
     for pos in openings::openings(seed, openings::DEFAULT_DEPTH).take(count) {
         println!("{}", openings::to_epd(&pos));
     }
+    Ok(())
+}
+
+/// `datagen <file> <minutes> [<threads> [<nodes> [<seed>]]]`: plays games of
+/// the engine against itself and appends them to the file, as training data
+/// for the evaluation network. By default it uses every processor thread and
+/// a seed taken from the clock.
+fn run_datagen(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("missing file")?;
+    let minutes: f64 = args
+        .get(1)
+        .ok_or("missing minutes")?
+        .parse()
+        .map_err(|_| "minutes must be a number")?;
+    let duration =
+        Duration::try_from_secs_f64(minutes * 60.0).map_err(|_| "minutes must be positive")?;
+    let number = |index: usize, name: &str, default: u64| match args.get(index) {
+        Some(text) => text
+            .parse()
+            .map_err(|_| format!("{name} must be a whole number")),
+        None => Ok(default),
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get() as u64);
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos() as u64);
+    let config = datagen::Config {
+        threads: number(2, "threads", threads)? as usize,
+        nodes: number(3, "nodes", datagen::DEFAULT_NODES)?,
+        duration,
+        seed: number(4, "seed", clock)?,
+    };
+    attacks::init();
+    println!(
+        "{} threads, {} nodes per move, seed {}",
+        config.threads, config.nodes, config.seed
+    );
+    datagen::run(Path::new(path), config, |totals, elapsed| {
+        let seconds = elapsed.as_secs_f64();
+        let percent = |count: u64| 100.0 * count as f64 / totals.games.max(1) as f64;
+        let [white, draws, black] = totals.results.map(percent);
+        println!(
+            "{:.0} s: {} games, {} positions ({:.0}/s), {:.0} nodes per move, \
+             white {white:.1}% draws {draws:.1}% black {black:.1}%",
+            seconds,
+            totals.games,
+            totals.positions,
+            totals.positions as f64 / seconds.max(1e-9),
+            totals.nodes as f64 / totals.positions.max(1) as f64,
+        );
+    })
+    .map_err(|err| format!("{path}: {err}"))
+}
+
+/// `tune <pairs> <nodes> [<threads> [<seed>]]`: tunes the search's numbers by
+/// self-play and prints them about once a minute. Only in builds with the
+/// `tune` feature.
+#[cfg(feature = "tune")]
+fn run_tune(args: &[String]) -> Result<(), String> {
+    let number = |index: usize, default: Option<u64>| match args.get(index) {
+        Some(text) => text.parse().map_err(|_| format!("'{text}' is no number")),
+        None => default.ok_or("usage: fishrod tune <pairs> <nodes> [<threads> [<seed>]]".into()),
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get() as u64);
+    let config = fishrod::tune::Config {
+        pairs: number(0, None)?,
+        nodes: number(1, None)?,
+        threads: number(2, Some(threads))? as usize,
+        seed: number(3, Some(1))?,
+    };
+    attacks::init();
+    fishrod::tune::run(config, |pairs, values| {
+        println!("{pairs} pairs");
+        for (name, value, error) in values {
+            match error {
+                Some(error) => println!("  {name}: {value:+.1} +- {error:.1} Elo"),
+                None => println!("  {name} = {value:.1}"),
+            }
+        }
+    });
     Ok(())
 }
 

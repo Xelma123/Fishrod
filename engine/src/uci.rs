@@ -17,11 +17,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::board::Position;
-use crate::eval::evaluate;
+use crate::endgame;
 use crate::movegen::legal_moves;
+use crate::nnue::{evaluate, load_network};
 use crate::play::{Style, with_think_time};
 use crate::search::strength::Strength;
-use crate::search::{Limits, Report, TranspositionTable, mate_in, search};
+use crate::search::{Limits, Report, SearchState, TranspositionTable, mate_in, search};
 use crate::types::{Color, Move, MoveKind};
 
 /// Default and largest `Hash`: the transposition table's size, in MiB.
@@ -42,7 +43,7 @@ const VARIETY_DEFAULT: u32 = 0;
 const VARIETY_MAX: u32 = 100;
 /// Moves assumed to remain until the next time control when the GUI does
 /// not say (`movestogo`).
-const DEFAULT_MOVES_TO_GO: u64 = 30;
+const DEFAULT_MOVES_TO_GO: u64 = 20;
 
 /// What the command loop does after a command.
 #[derive(Debug, PartialEq, Eq)]
@@ -80,6 +81,8 @@ struct Uci<W> {
     /// Kept from one search to the next for the whole game; shared with the
     /// search thread.
     tt: Arc<TranspositionTable>,
+    /// Likewise; locked by the search thread while it runs.
+    state: Arc<Mutex<SearchState>>,
     /// Shared with the search thread, which prints its own lines.
     out: Arc<Mutex<W>>,
     /// The running or finished search that has not been waited for yet.
@@ -147,6 +150,7 @@ impl<W: Write + Send + 'static> Uci<W> {
                 TranspositionTable::new(HASH_DEFAULT as usize)
                     .expect("the default hash table fits in memory"),
             ),
+            state: Arc::new(Mutex::new(SearchState::new())),
             out: Arc::new(Mutex::new(out)),
             search: None,
         }
@@ -172,6 +176,10 @@ impl<W: Write + Send + 'static> Uci<W> {
                 self.position = Position::startpos();
                 self.history.clear();
                 self.tt.clear();
+                self.state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
             }
             "position" => {
                 self.stop_search();
@@ -189,7 +197,8 @@ impl<W: Write + Send + 'static> Uci<W> {
             "stop" => self.stop_search(),
             // Not part of UCI: shows the current position, for debugging by hand.
             "d" => {
-                let score = evaluate(&self.position);
+                let score =
+                    endgame::score(&self.position).unwrap_or_else(|| evaluate(&self.position));
                 let white_view = match self.position.side_to_move() {
                     Color::White => score,
                     Color::Black => -score,
@@ -231,6 +240,7 @@ impl<W: Write + Send + 'static> Uci<W> {
             Strength::MIN_ELO,
             Strength::MAX_ELO
         ))?;
+        self.say("option name EvalFile type string default <empty>")?;
         self.say("option name GameLog type string default <empty>")?;
         self.say("uciok")
     }
@@ -263,6 +273,7 @@ impl<W: Write + Send + 'static> Uci<W> {
         let chess960 = self.chess960;
         let game_log = self.game_log.clone();
         let tt = Arc::clone(&self.tt);
+        let state = Arc::clone(&self.state);
         let infinite = command.infinite;
         let unbounded = infinite
             || (limits.depth.is_none() && limits.nodes.is_none() && limits.hard_time.is_none());
@@ -270,9 +281,20 @@ impl<W: Write + Send + 'static> Uci<W> {
             // If the output is gone, so is the GUI: there is no one left to
             // tell, so write errors are ignored here.
             let start = Instant::now();
-            let outcome = search(&position, &history, limits, &tt, &thread_stop, |report| {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let report = |report: &Report| {
                 let _ = write_line(&out, info_line(report, tt.hashfull(), chess960));
-            });
+            };
+            let outcome = search(
+                &position,
+                &history,
+                limits,
+                &tt,
+                &mut state,
+                &thread_stop,
+                report,
+            );
+            drop(state);
             let time = start.elapsed();
             // Seeded from the clock, so that games differ.
             let played = plan.pick(&outcome, position.key() ^ clock_seed());
@@ -402,14 +424,19 @@ impl<W: Write + Send + 'static> Uci<W> {
             "uci_chess960" => self.chess960 = parse_check(&value)?,
             "uci_limitstrength" => self.limit_strength = parse_check(&value)?,
             "uci_elo" => {
-                let elo = parse_spin(&value, Strength::MIN_ELO.into(), Strength::MAX_ELO.into())?;
+                let largest = Strength::LARGEST_SETTING.into();
+                let elo = parse_spin(&value, Strength::MIN_ELO.into(), largest)?;
                 self.elo = elo as u32;
             }
-            // An empty value, or the "<empty>" placeholder, turns the log off.
-            "gamelog" => {
-                self.game_log =
-                    (!value.is_empty() && value != "<empty>").then(|| PathBuf::from(&value));
+            // Everything starts afresh with the new network: scores from
+            // the old one do not fit.
+            "evalfile" => {
+                load_network(parse_path(&value).as_deref())
+                    .map_err(|err| format!("cannot use the network '{value}': {err}"))?;
+                self.tt.clear();
+                self.state = Arc::new(Mutex::new(SearchState::new()));
             }
+            "gamelog" => self.game_log = parse_path(&value),
             _ => return Err(format!("unknown option '{name}'")),
         }
         Ok(())
@@ -565,6 +592,12 @@ fn parse_spin(value: &str, min: u64, max: u64) -> Result<u64, String> {
     } else {
         Err(format!("{number} is outside {min}..={max}"))
     }
+}
+
+/// Reads the value of a string option that names a file: none if it is empty
+/// or the "<empty>" placeholder.
+fn parse_path(value: &str) -> Option<PathBuf> {
+    (!value.is_empty() && value != "<empty>").then(|| PathBuf::from(value))
 }
 
 /// Parses the value of a `check` option: `true` or `false`.
@@ -786,6 +819,28 @@ mod tests {
     }
 
     #[test]
+    fn a_network_can_be_loaded_from_a_file() {
+        // The built-in network's own file: nothing changes for other tests.
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/net/fishrod.nnue");
+        let (_, out) = session(&format!("setoption name EvalFile value {file}\ngo depth 2"));
+        assert!(!out.contains("info string"), "{out}");
+        assert!(out.contains("bestmove "));
+        // Without a path, the built-in network is used again.
+        let (_, out) = session("setoption name EvalFile value <empty>");
+        assert_eq!(out, "");
+        // Something else is refused, and the engine plays on.
+        let other = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        for file in ["nowhere.nnue", other] {
+            let (_, out) = session(&format!("setoption name EvalFile value {file}\ngo depth 2"));
+            assert!(
+                out.starts_with("info string cannot use the network"),
+                "{out}"
+            );
+            assert!(out.contains("bestmove "));
+        }
+    }
+
+    #[test]
     fn go_prints_info_and_bestmove() {
         let (_, out) = session("position startpos\ngo depth 3");
         assert!(out.starts_with("info depth 1 score cp "), "{out}");
@@ -850,12 +905,12 @@ mod tests {
         let go = |args: &str| GoCommand::parse(args).unwrap();
         let ms = |millis: u64| Some(Duration::from_millis(millis));
 
-        // White: (60000 - 10) / 30 + 1000 * 3/4 = 1999 + 750 = 2749 ms target.
+        // White: (60000 - 10) / 20 + 1000 * 3/4 = 2999 + 750 = 3749 ms target.
         let limits = go("wtime 60000 btime 30000 winc 1000 binc 0").limits(Color::White, 10, 0);
-        assert_eq!((limits.soft_time, limits.hard_time), (ms(1374), ms(8247)));
-        // Black: (30000 - 10) / 30 = 999 ms target.
+        assert_eq!((limits.soft_time, limits.hard_time), (ms(1874), ms(11_247)));
+        // Black: (30000 - 10) / 20 = 1499 ms target.
         let limits = go("wtime 60000 btime 30000 winc 1000 binc 0").limits(Color::Black, 10, 0);
-        assert_eq!((limits.soft_time, limits.hard_time), (ms(499), ms(2997)));
+        assert_eq!((limits.soft_time, limits.hard_time), (ms(749), ms(4497)));
         // The last move before the time control: never more than half of what is left.
         let limits = go("wtime 100 btime 100 movestogo 1").limits(Color::White, 10, 0);
         assert_eq!(limits.hard_time, ms(45));
@@ -924,9 +979,9 @@ mod tests {
         };
         let times = |limits: Limits| (limits.soft_time, limits.hard_time, limits.max_time);
 
-        // 10+5: the clock alone allows 11874 ms, or 71247 ms at most.
+        // 10+5: the clock alone allows 16874 ms, or 101247 ms at most.
         let ten_five = "wtime 600000 btime 600000 winc 5000 binc 5000";
-        assert_eq!(times(limits(ten_five, 0)), (ms(11874), ms(71247), None));
+        assert_eq!(times(limits(ten_five, 0)), (ms(16874), ms(101_247), None));
         assert_eq!(
             times(limits(ten_five, 4000)),
             (ms(3000), ms(4000), ms(8000))
