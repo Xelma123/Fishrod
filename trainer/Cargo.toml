@@ -1,0 +1,9 @@
+[package]
+name = "fishrod-trainer"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Trains Fishrod's evaluation network on its own games"
+
+[dependencies]
+fishrod = { path = "../engine" }
