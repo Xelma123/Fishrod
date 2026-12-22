@@ -17,24 +17,10 @@
 # Paylaşmak için hazırlanan paketler
 /dist/
 
-# Claude Code kişisel ayarları
-.claude/settings.local.json
-.claude/launch.json
-
 # Defter ve işletim sistemi artıkları
 .ipynb_checkpoints/
 .DS_Store
 Thumbs.db
 
-#Agentic Ai Setup
-CLAUDE.md
-
-KURULUM.md
-
-BASLANGIC_PROMPTU.md
-
-docs/
-
-DEVIR.md
 # Web version: the engine module is built by tools/build-web.sh
 /web/www/fishrod.wasm
