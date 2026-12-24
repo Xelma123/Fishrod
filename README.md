@@ -2,7 +2,7 @@
 
 Fishrod is a UCI chess engine written from scratch in Rust.
 
-**Status:** Phase 5 of 7. The hand-crafted evaluation has given way to a neural network trained on Fishrod's own games. Against Stockfish's strength-limited mode, the latest release, 0.1.0, measured at about 2500 on the CCRL 40/4 scale, and a development version of December 2026 at about 3100; the current version beats that one by about 150 Elo in direct matches. Changes that affect its strength are tested with an SPRT.
+**Status:** Version 0.2.0, phase 5 of 7. The hand-crafted evaluation has given way to a neural network trained on Fishrod's own games. Against Stockfish's strength-limited mode, version 0.1.0 measured at about 2500 on the CCRL 40/4 scale, and a development version of December 2026 at about 3100; version 0.2.0 beats that one by about 150 Elo in direct matches. Changes that affect its strength are tested with an SPRT.
 
 ## Design
 

@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "fishrod"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "fishrod-trainer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fishrod",
 ]
 
 [[package]]
 name = "fishrod-web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fishrod",
 ]
