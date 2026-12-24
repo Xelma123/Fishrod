@@ -19,10 +19,11 @@ const MOMENTUM_KEPT: f32 = 0.9;
 const VARIANCE_KEPT: f32 = 0.999;
 /// Keeps the division sane for weights that have not seen a gradient yet.
 const EPSILON: f32 = 1e-8;
-/// The feature and output weights stay within this range. Scaled up to whole
-/// numbers the output weights then stay below 127, so that the engine can
-/// multiply them with an activation (up to 255) in 16 bits.
-pub const MAX_WEIGHT: f32 = 1.98;
+/// The weights of the hidden layer stay within this range, so that the engine
+/// can add up the rows of all pieces in 16 bits.
+const MAX_WEIGHT: f32 = 1.98;
+/// Those of the first dense layer stay within this one, as the engine needs it.
+const MAX_FIRST_WEIGHT: f32 = fishrod::nnue::MAX_FIRST_WEIGHT as f32 / fishrod::nnue::QB as f32;
 /// Averages closer to zero than this are set to zero. They no longer matter,
 /// and the processor is very slow with numbers that are almost too small for
 /// it.
@@ -126,12 +127,21 @@ impl Shard {
 
         // Biases are free: decay is there to keep the network from relying on
         // single inputs, and only the weights must fit the engine's numbers.
-        for (group, decay, limit) in [
-            (shape.feature_weights(), step.decay, MAX_WEIGHT),
-            (shape.feature_biases(), 0.0, f32::INFINITY),
-            (shape.output_weights(), step.decay, MAX_WEIGHT),
-            (shape.output_biases(), 0.0, f32::INFINITY),
-        ] {
+        // Those of the last two layers have room enough there.
+        let bias = (0.0, f32::INFINITY);
+        let within = |limit| (step.decay, limit);
+        let free = within(f32::INFINITY);
+        let rules = [
+            within(MAX_WEIGHT),
+            bias,
+            within(MAX_FIRST_WEIGHT),
+            bias,
+            free,
+            bias,
+            free,
+            bias,
+        ];
+        for (group, (decay, limit)) in shape.groups().into_iter().zip(rules) {
             let start = group.start.max(self.range.start);
             let end = group.end.min(self.range.end);
             if start < end {
@@ -175,14 +185,14 @@ mod tests {
 
     #[test]
     fn a_steady_gradient_moves_weights_by_the_learning_rate() {
-        let shape = Shape { hidden: 3 };
+        let shape = Shape { hidden: 4 };
         // Tiny gradients count as much as large ones.
         for gradient in [-1e-4, 5.0] {
-            let mut state = State::new(vec![0.5; shape.parameters()]);
+            let mut state = State::new(vec![0.2; shape.parameters()]);
             for count in 1..=10 {
                 step(&mut state, shape, gradient, Step::new(0.01, 0.0, count));
             }
-            let expected = 0.5 - 0.1 * gradient.signum();
+            let expected = 0.2 - 0.1 * gradient.signum();
             for weight in &state.weights {
                 assert!((weight - expected).abs() < 1e-4, "{weight}");
             }
@@ -191,20 +201,23 @@ mod tests {
 
     #[test]
     fn weights_decay_and_stay_in_range_but_biases_are_free() {
-        let shape = Shape { hidden: 3 };
-        let mut state = State::new(vec![1.0; shape.parameters()]);
+        let shape = Shape { hidden: 4 };
+        let mut state = State::new(vec![0.4; shape.parameters()]);
         step(&mut state, shape, 0.0, Step::new(0.1, 0.5, 1));
-        assert!((state.weights[0] - 0.95).abs() < 1e-6);
-        assert!((state.weights[shape.output_weights().start] - 0.95).abs() < 1e-6);
-        assert_eq!(state.weights[shape.feature_biases().start], 1.0);
-        assert_eq!(state.weights[shape.output_biases().start], 1.0);
+        // Weights and biases take turns.
+        for (index, group) in shape.groups().into_iter().enumerate() {
+            let expected = if index % 2 == 0 { 0.38 } else { 0.4 };
+            assert!((state.weights[group.start] - expected).abs() < 1e-6);
+        }
 
         for count in 2..=100 {
             step(&mut state, shape, -1.0, Step::new(0.1, 0.0, count));
         }
         assert_eq!(state.weights[0], MAX_WEIGHT);
-        assert_eq!(state.weights[shape.output_weights().start], MAX_WEIGHT);
+        assert_eq!(state.weights[shape.first_weights().start], MAX_FIRST_WEIGHT);
+        for group in &shape.groups()[3..] {
+            assert!(state.weights[group.start] > 5.0);
+        }
         assert!(state.weights[shape.feature_biases().start] > 5.0);
-        assert!(state.weights[shape.output_biases().start] > 5.0);
     }
 }

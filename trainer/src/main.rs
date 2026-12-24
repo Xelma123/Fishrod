@@ -39,7 +39,7 @@ usage: fishrod-trainer prepare <out-prefix> <games.vf>... [seed=<n>]
        fishrod-trainer quantise <checkpoint> <network.nnue>
        fishrod-trainer eval <checkpoint> [\"<fen>\"...]
 train's keys and their defaults:
-       hidden=256 passes=20 batch=16384 lr=0.001 final_lr=0.00001 lambda=0.3
+       hidden=512 passes=12 batch=16384 lr=0.001 final_lr=0.00001 lambda=0.15
        final_lambda=<lambda> decay=0.01 seed=1 threads=<all>
        resume=<checkpoint>      go on with an interrupted training
        start_from=<checkpoint>  begin a new training with these weights";

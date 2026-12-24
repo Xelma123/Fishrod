@@ -6,14 +6,22 @@
 //! input adds its own row of weights to that perspective's hidden layer (its
 //! accumulator). A move only touches a few pieces, so the hidden layers are
 //! not worked out afresh for every position but updated: that is what makes
-//! the network "efficiently updatable" (Yu Nasu, 2018). The two hidden layers
-//! then feed a single output, the score for the side to move.
+//! the network "efficiently updatable" (Yu Nasu, 2018).
+//!
+//! The rest of the network is small enough to be worked out for every
+//! position. The neurons of each hidden layer are multiplied in pairs, so that
+//! the network can tell when two things come together. Two dense layers, of 8
+//! and 32 neurons, turn these products into the score for the side to move.
+//! Products and a few layers behind the accumulators are what the networks of
+//! the strongest engines have in common, Stockfish's among them; the sizes
+//! suit the number of games that this network learns from.
 //!
 //! This file fixes the layout that the engine and the trainer share: which
 //! input a piece switches on, how the numbers are scaled, and how a network
-//! is stored in a file. `network` reads the file, `evaluator` does the
-//! arithmetic.
+//! is stored in a file. `network` reads the file, `evaluator` keeps the
+//! hidden layers up to date, and `dense` does the rest.
 
+mod dense;
 mod evaluator;
 mod network;
 
@@ -25,16 +33,49 @@ use crate::types::{Color, Piece, Square};
 /// Inputs per perspective: 2 colors, 6 piece types and 64 squares.
 pub const INPUTS: usize = 768;
 /// Neurons in the hidden layer of each perspective.
-pub const HIDDEN: usize = 256;
-/// Output weights come in this many sets, chosen by the number of pieces on
-/// the board, since the same features matter differently in an endgame.
+pub const HIDDEN: usize = 512;
+/// Neurons in the first dense layer. It hands on each sum twice, clamped to
+/// 0..1 and squared.
+pub const FIRST: usize = 8;
+pub const FIRST_OUT: usize = 2 * FIRST;
+/// Neurons in the second dense layer.
+pub const SECOND: usize = 32;
+/// The dense layers come in this many sets, chosen by the number of pieces on
+/// the board, since the same things matter differently in an endgame.
 pub const OUTPUT_BUCKETS: usize = 8;
 
-/// The scale of the hidden layer's whole numbers: a neuron at full
-/// activation, 1.0 in training, is stored as this.
+// How the numbers are scaled. In training every activation lies between 0 and
+// 1; the engine calculates with whole numbers. Its arithmetic, step by step:
+//
+// - hidden sums are clamped to 0..=QA; the product of two of them, divided by
+//   2^PRODUCT_SHIFT and rounded to the nearest, fits a byte. All other
+//   divisions round down;
+// - weights of the first dense layer are scaled by QB and are at most
+//   MAX_FIRST_WEIGHT, so that two of them, times a byte each, add up in 16
+//   bits; the layer's sums are divided by 2^FIRST_SHIFT, which makes them ONE at
+//   full activation, clamped to -ONE..=ONE, and handed on twice: without the
+//   negative ones, and squared and divided by 2^SQUARE_SHIFT;
+// - weights of the second dense layer are scaled so that its sums, divided by
+//   2^SECOND_SHIFT, are ONE at full activation again; they are clamped to
+//   0..=ONE, squared and divided by 2^SQUARE_SHIFT;
+// - output weights are scaled so that the last sum, divided by
+//   2^OUTPUT_SHIFT, is in centipawns.
+
+/// A hidden neuron at full activation.
 pub const QA: i32 = 255;
-/// The scale of the output weights.
-pub const QB: i32 = 64;
+pub const PRODUCT_SHIFT: u32 = 8;
+/// The scale of the first dense layer's weights.
+pub const QB: i32 = 128;
+/// The largest of those weights, one half: a byte times twice this fits 16
+/// bits.
+pub const MAX_FIRST_WEIGHT: i32 = 64;
+pub const FIRST_SHIFT: u32 = 5;
+/// A neuron of the dense layers at full activation:
+/// `QA * QA * QB / 2^(PRODUCT_SHIFT + FIRST_SHIFT)`, rounded.
+pub const ONE: i32 = 1016;
+pub const SQUARE_SHIFT: u32 = 10;
+pub const SECOND_SHIFT: u32 = 8;
+pub const OUTPUT_SHIFT: u32 = 10;
 /// Centipawns per unit of the network's output. The network is trained so
 /// that the logistic function of its output is the expected score of the
 /// game, so this is also the scale that turns centipawns into chances.
@@ -43,19 +84,23 @@ pub const SCALE: i32 = 200;
 /// The first bytes of a network file.
 pub const MAGIC: [u8; 8] = *b"FISHROD\0";
 /// The version of the file format.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 /// The size of the file header. It holds, after the magic bytes and as
-/// little-endian 32-bit numbers: the format version, the hidden layer size,
-/// the number of king buckets (1), `OUTPUT_BUCKETS`, `QA`, `QB` and `SCALE`;
-/// the rest is zero.
+/// little-endian 32-bit numbers: the format version, `HIDDEN`, `FIRST`,
+/// `SECOND`, `OUTPUT_BUCKETS`, `QA`, `QB` and `SCALE`; the rest is zero.
 ///
 /// The weights follow, little-endian as well:
 ///
-/// - for each input, its row of hidden layer weights (`i16`, scaled by `QA`);
-/// - the hidden layer's biases (`i16`, scaled by `QA`);
-/// - for each output bucket, the weights of the hidden layer of the side to
-///   move, then those of the other side's (`i16`, scaled by `QB`);
-/// - for each output bucket, its bias (`i32`, scaled by `QA * QB`).
+/// - for each input, its row of hidden layer weights (`i16`);
+/// - the hidden layer's biases (`i16`);
+/// - for each output bucket, the weights of the first dense layer (`i8`): a
+///   row of `HIDDEN` for each neuron, the side to move's products first;
+/// - for each output bucket, the first dense layer's biases (`i32`);
+/// - for each output bucket, the weights of the second dense layer (`i16`): a
+///   row of `FIRST_OUT` for each neuron, the squares last;
+/// - for each output bucket, the second dense layer's biases (`i32`);
+/// - for each output bucket, the output weights (`i16`);
+/// - for each output bucket, the output's bias (`i32`).
 pub const HEADER_BYTES: usize = 64;
 
 /// The input that `piece` on `sq` switches on in the hidden layer of

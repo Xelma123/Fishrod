@@ -4,11 +4,14 @@
 use std::f64::consts::PI;
 use std::str::FromStr;
 
+use fishrod::nnue::HIDDEN;
+
 /// What decides the outcome of a training, besides the positions. Checkpoints
 /// carry these along, so that a resumed training goes on as it began.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    /// Neurons in the hidden layer, for each of the two perspectives.
+    /// Neurons in the hidden layer, for each of the two perspectives. The
+    /// engine only takes networks of its own size, the default.
     pub hidden: usize,
     /// How many times the training goes through all positions.
     pub passes: usize,
@@ -30,12 +33,12 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            hidden: 256,
-            passes: 20,
+            hidden: HIDDEN,
+            passes: 12,
             batch: 16_384,
             lr: 0.001,
             final_lr: 0.000_01,
-            lambda: 0.3,
+            lambda: 0.15,
             final_lambda: None,
             decay: 0.01,
             seed: 1,
@@ -200,6 +203,7 @@ mod tests {
     #[test]
     fn the_rate_climbs_and_then_falls() {
         let mut settings = Settings::default();
+        settings.set("lambda", "0.3").unwrap();
         settings.set("final_lambda", "0.9").unwrap();
         let schedule = Schedule::new(&settings, 10_001);
         assert_eq!(schedule.warm_up, 100);

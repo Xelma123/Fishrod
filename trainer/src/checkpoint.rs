@@ -20,7 +20,7 @@ use crate::quantised::{Quantised, Shifts};
 use crate::settings::Settings;
 
 /// The first bytes of a checkpoint. The last one is the format's version.
-const MAGIC: [u8; 8] = *b"FRTRAIN\x01";
+const MAGIC: [u8; 8] = *b"FRTRAIN\x02";
 
 /// A training in progress.
 #[derive(Clone, Debug, PartialEq)]
@@ -131,11 +131,11 @@ mod tests {
     #[test]
     fn checkpoints_survive_a_round_trip() {
         let settings = Settings {
-            hidden: 5,
+            hidden: 6,
             final_lambda: Some(0.7),
             ..Settings::default()
         };
-        let shape = Shape { hidden: 5 };
+        let shape = Shape { hidden: 6 };
         let mut rng = Rng::new(3);
         let mut random = || shape.random_weights(&mut rng);
         let checkpoint = Checkpoint {

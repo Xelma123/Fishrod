@@ -10,8 +10,9 @@
 
 use std::sync::Arc;
 
+use super::dense::Dense;
 use super::network::{Layer, Network, network};
-use super::{HIDDEN, QA, QB, SCALE, feature, orientation, output_bucket};
+use super::{HIDDEN, feature, orientation, output_bucket};
 use crate::board::{CastlingSide, Position};
 use crate::types::{Color, Move, MoveKind, Piece, PieceType, Square};
 
@@ -144,25 +145,42 @@ impl Evaluator {
     pub fn evaluate(&mut self, pos: &Position) -> i32 {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
+            if std::arch::is_x86_feature_detected!("avxvnni") {
+                // SAFETY: the processor has both, as was just checked.
+                #[allow(unsafe_code)]
+                return unsafe { self.evaluate_vnni(pos) };
+            }
             // SAFETY: the processor has AVX2, as was just checked.
             #[allow(unsafe_code)]
             return unsafe { self.evaluate_avx2(pos) };
         }
-        self.evaluate_with(pos, weigh)
+        self.evaluate_with(pos, Dense::score)
     }
 
     /// The evaluation, compiled to use AVX2 instructions.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     fn evaluate_avx2(&mut self, pos: &Position) -> i32 {
-        self.evaluate_with(pos, |hidden, weights| weigh_avx2(hidden, weights))
+        self.evaluate_with(pos, |dense, us, them| dense.score_avx2(us, them))
     }
 
-    /// The evaluation, with `weigh` to work out the output. The loops are
-    /// plain Rust, which the compiler turns into vector instructions.
-    /// Whole numbers give the same score on every processor.
+    /// The evaluation, compiled to use AVX2 and AVX-VNNI instructions.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,avxvnni")]
+    fn evaluate_vnni(&mut self, pos: &Position) -> i32 {
+        self.evaluate_with(pos, |dense, us, them| dense.score_vnni(us, them))
+    }
+
+    /// The evaluation, with `score` to do the dense layers. The loops that
+    /// update the hidden layers are plain Rust, which the compiler turns into
+    /// vector instructions. Whole numbers give the same score on every
+    /// processor.
     #[inline(always)]
-    fn evaluate_with(&mut self, pos: &Position, weigh: impl Fn(&Layer, &Layer) -> i32) -> i32 {
+    fn evaluate_with(
+        &mut self,
+        pos: &Position,
+        score: impl Fn(&Dense, &Layer, &Layer) -> i32,
+    ) -> i32 {
         for perspective in Color::ALL {
             if !self.stack[self.top].ready[perspective.index()] {
                 self.update(pos, perspective);
@@ -170,14 +188,9 @@ impl Evaluator {
         }
         let us = pos.side_to_move();
         let hidden = &self.stack[self.top].hidden;
-        let bucket = output_bucket(pos.occupied().popcount());
-        let sum = [us, !us]
-            .into_iter()
-            .zip(&self.network.output_weights[bucket])
-            .map(|(side, weights)| weigh(&hidden[side.index()], weights))
-            .sum::<i32>();
-        let value = sum / QA + self.network.output_biases[bucket];
-        (value * SCALE / (QA * QB)).clamp(-MAX_EVALUATION, MAX_EVALUATION)
+        let dense = &self.network.dense[output_bucket(pos.occupied().popcount())];
+        score(dense, &hidden[us.index()], &hidden[(!us).index()])
+            .clamp(-MAX_EVALUATION, MAX_EVALUATION)
     }
 
     /// Brings the hidden layer of `perspective` up to date with `pos`.
@@ -252,55 +265,6 @@ impl Network {
         }
         hidden
     }
-}
-
-/// What one hidden layer adds to the output, scaled by `QA * QA * QB`.
-///
-/// Each neuron's value is clamped to 0..=QA and squared (the SCReLU
-/// activation), then weighted. Multiplying value and weight first keeps the
-/// product within 16 bits, so the processor can work on twice as many
-/// neurons at a time as with the square; this order comes from the engine
-/// Lizard.
-#[inline(always)]
-fn weigh(hidden: &Layer, weights: &Layer) -> i32 {
-    let mut sum = 0;
-    for i in 0..HIDDEN {
-        let value = hidden.0[i].clamp(0, QA as i16);
-        let weighted = value.wrapping_mul(weights.0[i]);
-        sum += i32::from(weighted) * i32::from(value);
-    }
-    sum
-}
-
-/// `weigh`, sixteen neurons at a time.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(unsafe_code)]
-fn weigh_avx2(hidden: &Layer, weights: &Layer) -> i32 {
-    use std::arch::x86_64::*;
-
-    let zero = _mm256_setzero_si256();
-    let full = _mm256_set1_epi16(QA as i16);
-    let mut sums = zero;
-    let (hidden, _) = hidden.0.as_chunks::<16>();
-    let (weights, _) = weights.0.as_chunks::<16>();
-    for (hidden, weights) in hidden.iter().zip(weights) {
-        // SAFETY: each pointer comes from a reference to sixteen 16-bit
-        // numbers, exactly the 32 bytes read; any alignment will do.
-        let (hidden, weights) = unsafe {
-            (
-                _mm256_loadu_si256(hidden.as_ptr().cast()),
-                _mm256_loadu_si256(weights.as_ptr().cast()),
-            )
-        };
-        let values = _mm256_min_epi16(_mm256_max_epi16(hidden, zero), full);
-        let weighted = _mm256_mullo_epi16(values, weights);
-        sums = _mm256_add_epi32(sums, _mm256_madd_epi16(weighted, values));
-    }
-    let mut lanes = [0; 8];
-    // SAFETY: `lanes` has room for the 32 bytes written; any alignment will do.
-    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), sums) };
-    lanes.iter().sum()
 }
 
 /// The score of a position on its own, in centipawns from the point of view
@@ -389,7 +353,7 @@ mod tests {
         for pos in bench::positions() {
             let mut evaluator = Evaluator::new(&pos, 0);
             assert_eq!(
-                evaluator.evaluate_with(&pos, weigh),
+                evaluator.evaluate_with(&pos, Dense::score),
                 evaluator.evaluate(&pos)
             );
         }
