@@ -14,7 +14,8 @@
 //! reductions search the quiet moves at the back of the list less deeply,
 //! and near the leaves hopeless moves are skipped altogether. On the other
 //! hand, a move that is clearly better than all others is searched deeper
-//! (singular extensions), and so are checks.
+//! (singular extensions), and so are checks and, on the principal variation,
+//! recaptures.
 //!
 //! When the depth runs out, a quiescence search keeps playing captures until
 //! the position is quiet, so that no position is judged in the middle of an
@@ -23,6 +24,10 @@
 //! come early. The transposition table remembers what was found about each
 //! position, across iterations and across searches. What the search learns
 //! about moves, and about the errors of the evaluation, also carries over.
+//!
+//! Several threads can search the same position together: each runs the whole
+//! search on its own, and they help one another through the table (see
+//! `search_together`).
 //!
 //! The parts: `negamax` is the tree search itself, `ordering` decides which
 //! moves come first, `history` holds what has been learned, `see` works out
@@ -39,18 +44,18 @@ mod see;
 pub(crate) mod strength;
 mod tt;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use self::history::{Corrections, History};
-use self::negamax::Searcher;
+use self::negamax::{Desk, Searcher, Seat};
 use self::pace::{Pace, clock_scale};
 use self::params::Params;
 pub use self::tt::TranspositionTable;
 use crate::board::Position;
 use crate::movegen::legal_moves;
 use crate::nnue::Evaluator;
-use crate::types::{Move, MoveList, PieceType};
+use crate::types::{Bitboard, Move, PieceType};
 
 /// The score of delivering mate right now. Mate in `n` plies scores
 /// `MATE - n`, so quicker mates score higher.
@@ -105,16 +110,25 @@ pub struct Limits {
     /// exact score in `Outcome::root_scores`. Slower: there are no cutoffs at
     /// the root. Used to play below full strength.
     pub exact_root_scores: bool,
+    /// How many of the best root moves to find, each with its score and line,
+    /// for analysis (`MultiPV`); 0 counts as 1. Only the best is played, and
+    /// looking for others takes time. With `exact_root_scores` it has no
+    /// effect.
+    pub lines: usize,
 }
 
 /// The result of one completed iteration, for progress output.
 pub struct Report<'a> {
     pub depth: u32,
     pub score: i32,
+    /// The nodes visited so far, by all threads together.
     pub nodes: u64,
     pub time: Duration,
     /// The principal variation: the line both sides are expected to play.
     pub pv: &'a [Move],
+    /// If `Limits::lines` asks for several: which one this is, from 1 for the
+    /// best.
+    pub line: Option<usize>,
 }
 
 /// What the search decided.
@@ -125,7 +139,10 @@ pub struct Outcome {
     pub score: i32,
     /// The deepest completed iteration.
     pub depth: u32,
+    /// The nodes visited, by all threads together.
     pub nodes: u64,
+    /// The principal variation, starting with the best move.
+    pub pv: Vec<Move>,
     /// Every root move with its exact score from the deepest completed
     /// iteration, if `Limits::exact_root_scores` was set; empty otherwise.
     pub root_scores: Vec<(Move, i32)>,
@@ -138,6 +155,7 @@ pub struct SearchState {
     evaluations: EvaluationCache,
     history: History,
     corrections: Corrections,
+    desks: Box<[Desk]>,
     #[cfg(feature = "tune")]
     pub(crate) params: Params,
 }
@@ -150,6 +168,7 @@ impl SearchState {
             evaluations: EvaluationCache::new(),
             history: History::new(),
             corrections: Corrections::new(),
+            desks: Desk::all(),
             #[cfg(feature = "tune")]
             params: Params::DEFAULT,
         }
@@ -215,27 +234,172 @@ pub fn search(
     tt: &TranspositionTable,
     state: &mut SearchState,
     stop: &AtomicBool,
-    mut report: impl FnMut(&Report),
+    report: impl FnMut(&Report),
 ) -> Outcome {
     tt.new_search();
+    deepen(root, history, limits, tt, state, stop, Seat::ALONE, report)
+}
+
+/// Searches like `search`, on one thread for each of `states`.
+///
+/// Every thread runs the whole search by itself. They share nothing but the
+/// transposition table, where each finds what the others have already worked
+/// out; and since the threads never run in step, they look at different parts
+/// of the tree at any moment. This is known as Lazy SMP. The first state's
+/// thread keeps the limits and makes the reports; the others go on until it
+/// is done. Node limits count the nodes of all threads, roughly.
+///
+/// With more than one thread the outcome depends on how the threads happen
+/// to run, so it varies from one search to the next.
+pub fn search_together(
+    root: &Position,
+    history: &[u64],
+    limits: Limits,
+    tt: &TranspositionTable,
+    states: &mut [SearchState],
+    stop: &AtomicBool,
+    mut report: impl FnMut(&Report),
+) -> Outcome {
+    let threads = states.len() as u64;
+    let (first, helpers) = states
+        .split_first_mut()
+        .expect("a search needs at least one state");
+    if helpers.is_empty() {
+        return search(root, history, limits, tt, first, stop, report);
+    }
+    tt.new_search();
+    let start = Instant::now();
+    let limits = Limits {
+        nodes: limits.nodes.map(|nodes| nodes / threads),
+        soft_nodes: limits.soft_nodes.map(|nodes| nodes / threads),
+        ..limits
+    };
+    let done = AtomicBool::new(false);
+    let counts: Vec<AtomicU64> = (0..threads).map(|_| AtomicU64::new(0)).collect();
+    let seat = |index| Seat {
+        index,
+        counts: &counts,
+    };
+    let mut outcomes = std::thread::scope(|scope| {
+        let helpers: Vec<_> = helpers
+            .iter_mut()
+            .enumerate()
+            .map(|(index, state)| {
+                let (done, seat) = (&done, seat(index + 1));
+                let limits = Limits::default();
+                scope.spawn(move || deepen(root, history, limits, tt, state, done, seat, |_| {}))
+            })
+            .collect();
+        let outcome = deepen(root, history, limits, tt, first, stop, seat(0), &mut report);
+        done.store(true, Ordering::Relaxed);
+        let mut outcomes = vec![outcome];
+        for helper in helpers {
+            // A panic in the search is a bug: pass it on rather than hide it.
+            outcomes.push(
+                helper
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        outcomes
+    });
+    let nodes = outcomes.iter().map(|outcome| outcome.nodes).sum();
+    // Only the first thread has scored every root move, or several lines.
+    let chosen = if limits.exact_root_scores || limits.lines > 1 {
+        0
+    } else {
+        elect(&outcomes)
+    };
+    let mut outcome = outcomes.swap_remove(chosen);
+    outcome.nodes = nodes;
+    if chosen != 0 {
+        report(&Report {
+            depth: outcome.depth,
+            score: outcome.score,
+            nodes,
+            time: start.elapsed(),
+            pv: &outcome.pv,
+            line: None,
+        });
+    }
+    outcome
+}
+
+/// Which thread's outcome to go by. The threads vote on the move: each one's
+/// vote for its own best move weighs more the deeper it has searched and the
+/// better it scored the move, and the deepest thread that voted for the
+/// winning move is chosen. A thread that has found a mate needs no votes.
+fn elect(outcomes: &[Outcome]) -> usize {
+    let worst = outcomes
+        .iter()
+        .filter(|outcome| outcome.depth > 0)
+        .map(|outcome| outcome.score)
+        .min()
+        .unwrap_or(0);
+    // Every completed depth counts, but a score 20 centipawns above the
+    // worst doubles the vote.
+    let weight = |outcome: &Outcome| match outcome.depth {
+        0 => 0,
+        depth => i64::from(depth) * i64::from(outcome.score - worst + 20),
+    };
+    let votes = |candidate: &Outcome| -> i64 {
+        outcomes
+            .iter()
+            .filter(|outcome| outcome.best_move == candidate.best_move)
+            .map(weight)
+            .sum()
+    };
+    let rank = |outcome: &Outcome| {
+        let mate = if outcome.depth > 0 && outcome.score >= MATE_BOUND {
+            outcome.score
+        } else {
+            0
+        };
+        (mate, votes(outcome), outcome.depth)
+    };
+    // The first of equals, so that the first thread wins a tie.
+    let mut chosen = 0;
+    for (index, outcome) in outcomes.iter().enumerate() {
+        if rank(outcome) > rank(&outcomes[chosen]) {
+            chosen = index;
+        }
+    }
+    chosen
+}
+
+/// Iterative deepening on one thread, which has `seat` among those that
+/// search `root` together.
+#[allow(clippy::too_many_arguments)]
+fn deepen(
+    root: &Position,
+    history: &[u64],
+    limits: Limits,
+    tt: &TranspositionTable,
+    state: &mut SearchState,
+    stop: &AtomicBool,
+    seat: Seat,
+    mut report: impl FnMut(&Report),
+) -> Outcome {
     #[cfg(feature = "tune")]
     let params = state.params;
     #[cfg(not(feature = "tune"))]
     let params = Params::DEFAULT;
-    let mut searcher = Searcher::new(root, history, &limits, tt, state, stop);
+    let mut searcher = Searcher::new(root, history, &limits, tt, state, stop, seat);
     let start = searcher.start;
 
     // Until an iteration completes, any legal move will have to do.
+    let checkers = root.checkers();
     let root_moves = legal_moves(root);
     let mut outcome = Outcome {
         best_move: root_moves.first().copied(),
         score: DRAW,
         depth: 0,
         nodes: 0,
+        pv: Vec::new(),
         root_scores: Vec::new(),
     };
     if outcome.best_move.is_none() {
-        if !root.checkers().is_empty() {
+        if !checkers.is_empty() {
             outcome.score = -MATE;
         }
         return outcome;
@@ -245,44 +409,60 @@ pub fn search(
         .depth
         .unwrap_or(MAX_PLY as u32)
         .clamp(1, MAX_PLY as u32 - 1);
-    let mut pv = MoveList::new();
+    let line_count = if limits.exact_root_scores {
+        1
+    } else {
+        limits.lines.clamp(1, root_moves.len())
+    };
+    // The lines of the last completed iteration, best first.
+    let mut lines: Vec<Line> = Vec::new();
     let mut soft_time = limits.soft_time;
     let mut pace = Pace::Normal;
     // Completed iterations in a row that kept the same best move.
     let mut stable_iterations = 0;
     for depth in 1..=max_depth {
-        // Aspiration windows: the score rarely moves far from one iteration
-        // to the next, so the search starts with a narrow window around the
-        // previous score, which cuts off more. A score outside the window is
-        // only a bound: the window widens on that side and the search
-        // repeats. Not with exact root scores, nor around a mate score.
-        let mut delta = params.aspiration;
-        let aspirate = depth >= ASPIRATION_MIN_DEPTH
-            && !limits.exact_root_scores
-            && mate_in(outcome.score).is_none();
-        let (mut alpha, mut beta) = if aspirate {
-            (outcome.score - delta, outcome.score + delta)
-        } else {
-            (-INFINITY, INFINITY)
-        };
-        let score = loop {
-            let score = searcher.negamax(root, depth as i32, alpha, beta, 0, true, &mut pv);
+        let previous = std::mem::take(&mut lines);
+        searcher.set_aside.clear();
+        for index in 0..line_count {
+            let guide = previous.get(index);
+            searcher.prev_pv = guide.map_or(Vec::new(), |line| line.pv.clone());
+            let window = (depth >= ASPIRATION_MIN_DEPTH && !limits.exact_root_scores)
+                .then(|| guide.map(|line| line.score))
+                .flatten();
+            let line = aspire(&mut searcher, root, checkers, depth, window, &params);
+            if let Some(line) = line {
+                searcher.set_aside.extend(line.pv.first());
+                lines.push(line);
+            }
             if searcher.stopped {
-                break score;
+                break;
             }
-            if score <= alpha {
-                alpha = (score - delta).max(-INFINITY);
-            } else if score >= beta {
-                beta = (score + delta).min(INFINITY);
-            } else {
-                break score;
-            }
-            delta *= 2;
-        };
-        // An interrupted iteration may have missed better moves: drop it.
+        }
+        lines.sort_by_key(|line| std::cmp::Reverse(line.score));
         if searcher.stopped {
+            // Cut short, the iteration still counts if it got as far as
+            // finding a better move than the last one did.
+            if !limits.exact_root_scores
+                && let Some(line) = lines.first()
+                && line.pv.first() != outcome.best_move.as_ref()
+            {
+                outcome.best_move = line.pv.first().copied();
+                outcome.score = line.score;
+                outcome.pv.clone_from(&line.pv);
+                report(&Report {
+                    depth,
+                    score: line.score,
+                    nodes: searcher.nodes + seat.others_nodes(),
+                    time: start.elapsed(),
+                    pv: &line.pv,
+                    line: (line_count > 1).then_some(1),
+                });
+            }
             break;
         }
+        let Some(Line { score, pv }) = lines.first().cloned() else {
+            break;
+        };
         let best_move = pv.first().copied().or(outcome.best_move);
         if depth > 1 && best_move == outcome.best_move {
             stable_iterations += 1;
@@ -303,16 +483,19 @@ pub fn search(
             score,
             depth,
             nodes: searcher.nodes,
+            pv,
             root_scores: std::mem::take(&mut searcher.root_scores),
         };
-        report(&Report {
-            depth,
-            score,
-            nodes: searcher.nodes,
-            time: start.elapsed(),
-            pv: &pv,
-        });
-        searcher.prev_pv = pv.clone();
+        for (index, line) in lines.iter().enumerate() {
+            report(&Report {
+                depth,
+                score: line.score,
+                nodes: searcher.nodes + seat.others_nodes(),
+                time: start.elapsed(),
+                pv: &line.pv,
+                line: (line_count > 1).then_some(index + 1),
+            });
+        }
         searcher.interruptible = true;
 
         // Another iteration would likely take several times as long as this
@@ -338,6 +521,59 @@ pub fn search(
     outcome
 }
 
+/// A move from the root with what is expected to follow, and its score.
+#[derive(Clone)]
+struct Line {
+    score: i32,
+    pv: Vec<Move>,
+}
+
+/// Searches the root to `depth` plies with aspiration windows: the score
+/// rarely moves far from one iteration to the next, so the search starts with
+/// a narrow window around the `previous` score, which cuts off more. A score
+/// outside the window is only a bound: the window widens on that side and the
+/// search repeats. Without a previous score, or if that was a mate, the window
+/// is wide from the start.
+///
+/// Returns the best line. If the search was stopped, that is the best of what
+/// it had looked at, or `None` if it had not got far enough to tell.
+fn aspire(
+    searcher: &mut Searcher,
+    root: &Position,
+    checkers: Bitboard,
+    depth: u32,
+    previous: Option<i32>,
+    params: &Params,
+) -> Option<Line> {
+    let mut delta = params.aspiration;
+    let (mut alpha, mut beta) = match previous {
+        Some(score) if mate_in(score).is_none() => (score - delta, score + delta),
+        _ => (-INFINITY, INFINITY),
+    };
+    let mut best = None;
+    loop {
+        let score = searcher.negamax(root, checkers, depth as i32, alpha, beta, 0, true);
+        // A move that beat alpha is better than all moves before it, even if
+        // its score is only a bound.
+        let pv = searcher.pv();
+        if !pv.is_empty() {
+            best = Some(Line { score, pv });
+        }
+        if searcher.stopped {
+            return best;
+        }
+        if score <= alpha {
+            alpha = (score - delta).max(-INFINITY);
+            best = None;
+        } else if score >= beta {
+            beta = (score + delta).min(INFINITY);
+        } else {
+            return best;
+        }
+        delta *= 2;
+    }
+}
+
 /// Whether neither side has enough material left to mate: no pawns, rooks or
 /// queens, and at most one knight or bishop on the board.
 pub fn insufficient_material(pos: &Position) -> bool {
@@ -349,8 +585,6 @@ pub fn insufficient_material(pos: &Position) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
     use crate::types::{MoveKind, Square};
 
@@ -547,6 +781,66 @@ mod tests {
     }
 
     #[test]
+    fn a_better_move_found_in_the_last_moment_counts() {
+        let mut late_finds = 0;
+        for (index, pos) in crate::bench::positions().iter().enumerate() {
+            for nodes in [2_000, 3_000, 4_000, 5_000, 6_000] {
+                let limits = Limits {
+                    nodes: Some(nodes + 13 * index as u64),
+                    ..Limits::default()
+                };
+                let mut reported = (0, None);
+                let outcome = search(
+                    pos,
+                    &[],
+                    limits,
+                    &table(),
+                    &mut SearchState::new(),
+                    &AtomicBool::new(false),
+                    |report| reported = (report.depth, report.pv.first().copied()),
+                );
+                // Whatever is played has been announced, with its line.
+                assert_eq!(outcome.best_move, reported.1);
+                assert_eq!(outcome.pv.first().copied(), reported.1);
+                // The depth is that of the last whole iteration.
+                late_finds += u32::from(reported.0 > outcome.depth);
+            }
+        }
+        assert!(late_finds > 0);
+    }
+
+    #[test]
+    fn several_lines_come_best_first() {
+        // The best move mates.
+        let pos = Position::from_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1").unwrap();
+        let limits = Limits {
+            lines: 3,
+            ..depth(4)
+        };
+        let mut lines = Vec::new();
+        let outcome = search(
+            &pos,
+            &[],
+            limits,
+            &table(),
+            &mut SearchState::new(),
+            &AtomicBool::new(false),
+            |report| {
+                if report.depth == 4 {
+                    lines.push((report.line, report.score, report.pv[0]));
+                }
+            },
+        );
+        let numbers: Vec<_> = lines.iter().map(|&(number, _, _)| number).collect();
+        assert_eq!(numbers, [Some(1), Some(2), Some(3)]);
+        assert!(lines.is_sorted_by_key(|&(_, score, _)| std::cmp::Reverse(score)));
+        assert_eq!(outcome.best_move, Some(lines[0].2));
+        assert!(lines[0].2 != lines[1].2 && lines[1].2 != lines[2].2);
+        assert_eq!(mate_in(outcome.score), Some(1));
+        assert_eq!(mate_in(lines[1].1), None);
+    }
+
+    #[test]
     fn stop_flag_ends_the_search_after_the_first_iteration() {
         let stop = AtomicBool::new(true);
         let outcome = search(
@@ -646,13 +940,16 @@ mod tests {
         let mut state = SearchState::new();
         let stop = AtomicBool::new(false);
         let first = search(&kiwipete, &[], depth(5), &tt, &mut state, &stop, |_| {});
-        // The second search finds most of the work already done.
+        // The second search finds most of the work already done. What was
+        // learned about moves is forgotten: it would lead the search to other
+        // positions, which the table does not know.
+        state.clear();
         let second = search(&kiwipete, &[], depth(5), &tt, &mut state, &stop, |_| {});
         assert!(
             second.nodes * 2 < first.nodes,
             "{} then {}",
-            second.nodes,
-            first.nodes
+            first.nodes,
+            second.nodes
         );
         assert!(legal_moves(&kiwipete).contains(&second.best_move.unwrap()));
 
@@ -662,6 +959,94 @@ mod tests {
         let after_clear = search(&kiwipete, &[], depth(5), &tt, &mut state, &stop, |_| {});
         assert_eq!(after_clear.nodes, first.nodes);
         assert_eq!(after_clear.best_move, first.best_move);
+    }
+
+    /// Searches on several threads, each starting afresh.
+    fn search_with_threads(pos: &Position, limits: Limits, threads: usize) -> Outcome {
+        let mut states: Vec<SearchState> = (0..threads).map(|_| SearchState::new()).collect();
+        let stop = AtomicBool::new(false);
+        search_together(pos, &[], limits, &table(), &mut states, &stop, |_| {})
+    }
+
+    #[test]
+    fn threads_search_together() {
+        let kiwipete = Position::from_fen(
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        )
+        .unwrap();
+        // One thread searches exactly as `search` does.
+        let alone = search_with_threads(&kiwipete, depth(6), 1);
+        assert_eq!(alone.nodes, search_quietly(&kiwipete, &[], depth(6)).nodes);
+        // More threads visit more nodes, and still find a legal move with
+        // the line it begins.
+        let together = search_with_threads(&kiwipete, depth(6), 4);
+        assert!(together.depth >= 6);
+        let mv = together.best_move.unwrap();
+        assert!(legal_moves(&kiwipete).contains(&mv));
+        assert_eq!(together.pv.first(), Some(&mv));
+
+        // The limits hold.
+        let limits = Limits {
+            soft_time: Some(Duration::from_millis(50)),
+            hard_time: Some(Duration::from_millis(50)),
+            ..Limits::default()
+        };
+        let start = Instant::now();
+        assert!(
+            search_with_threads(&kiwipete, limits, 4)
+                .best_move
+                .is_some()
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // Without a legal move there is nothing to search.
+        let stalemate = Position::from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1").unwrap();
+        let outcome = search_with_threads(&stalemate, depth(3), 4);
+        assert_eq!((outcome.best_move, outcome.score), (None, 0));
+        // A mate is found by all.
+        let mate = Position::from_fen("7k/8/8/8/8/8/R7/1R4K1 w - - 0 1").unwrap();
+        let outcome = search_with_threads(&mate, depth(5), 4);
+        assert_eq!(mate_in(outcome.score), Some(2));
+        // Exact root scores come from the thread that has them.
+        let limits = Limits {
+            exact_root_scores: true,
+            ..depth(3)
+        };
+        let outcome = search_with_threads(&kiwipete, limits, 3);
+        assert_eq!(outcome.root_scores.len(), legal_moves(&kiwipete).len());
+    }
+
+    #[test]
+    fn threads_vote_for_the_move() {
+        use Square as S;
+        let outcome = |mv, score, depth| Outcome {
+            best_move: Some(mv),
+            score,
+            depth,
+            nodes: 0,
+            pv: vec![mv],
+            root_scores: Vec::new(),
+        };
+        let (a, b) = (
+            Move::new(S::E2, S::E4, MoveKind::DoublePush),
+            Move::new(S::D2, S::D4, MoveKind::DoublePush),
+        );
+        // Alike, the first thread decides.
+        assert_eq!(elect(&[outcome(a, 10, 9), outcome(b, 10, 9)]), 0);
+        // Two agree against one; the deeper of the two is taken.
+        let two_to_one = [outcome(a, 10, 9), outcome(b, 12, 9), outcome(b, 9, 10)];
+        assert_eq!(elect(&two_to_one), 2);
+        // Threads that have not completed an iteration have no say.
+        let unfinished = [outcome(a, 10, 9), outcome(b, 0, 0), outcome(b, 0, 0)];
+        assert_eq!(elect(&unfinished), 0);
+        // The quickest mate beats any number of votes.
+        let mates = [
+            outcome(a, 300, 12),
+            outcome(a, 300, 12),
+            outcome(b, MATE - 9, 11),
+            outcome(b, MATE - 5, 10),
+        ];
+        assert_eq!(elect(&mates), 3);
     }
 
     #[test]

@@ -174,7 +174,7 @@ mod tests {
         };
         let plan = club.plan(&later, clock, false);
         assert!(!plan.draws_move());
-        assert_eq!(plan.limits.nodes, Some(2_322));
+        assert_eq!(plan.limits.nodes, Some(Strength::new(2000).nodes()));
         assert!(club.plan(&start, clock, false).draws_move());
     }
 }

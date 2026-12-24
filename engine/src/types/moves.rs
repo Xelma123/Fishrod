@@ -154,6 +154,20 @@ impl MoveList {
     pub fn clear(&mut self) {
         self.len = 0;
     }
+
+    /// Removes the moves that `keep` does not approve of. The others stay in
+    /// their order.
+    pub fn retain(&mut self, mut keep: impl FnMut(Move) -> bool) {
+        let mut kept = 0;
+        for index in 0..self.len {
+            let mv = self.moves[index];
+            if keep(mv) {
+                self.moves[kept] = mv;
+                kept += 1;
+            }
+        }
+        self.len = kept;
+    }
 }
 
 impl Default for MoveList {
@@ -258,5 +272,10 @@ mod tests {
         assert_eq!(list[1], b);
         assert!(list.contains(&a));
         assert_eq!(list.iter().copied().collect::<Vec<_>>(), [a, b]);
+        list.push(a);
+        list.retain(|mv| mv != b);
+        assert_eq!(list[..], [a, a]);
+        list.clear();
+        assert!(list.is_empty());
     }
 }

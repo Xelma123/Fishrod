@@ -13,30 +13,129 @@
 //! can expose the king sideways, so it is checked on the resulting board.
 
 use super::attacks::{
-    between, bishop_attacks, king_attacks, knight_attacks, line, pawn_attacks, rook_attacks,
+    between, bishop_attacks, king_attacks, knight_attacks, line, pawn_attacks, queen_attacks,
+    queen_lines, rook_attacks,
 };
 use crate::board::{CastlingSide, Position};
 use crate::types::{Bitboard, Color, Move, MoveKind, MoveList, PieceType, Square};
 
 /// All legal moves in `pos`.
 pub fn legal_moves(pos: &Position) -> MoveList {
-    generate::<false>(pos)
+    let mut list = MoveList::new();
+    generate::<false>(pos, pos.checkers(), None, &mut list);
+    list
+}
+
+/// Replaces what is in `list` with all legal moves in `pos`. The search knows
+/// the `checkers` already and the squares the opponent attacks, `threats`,
+/// and has a list to fill, all of which saves time.
+pub(crate) fn fill_legal_moves(
+    pos: &Position,
+    checkers: Bitboard,
+    threats: Bitboard,
+    list: &mut MoveList,
+) {
+    generate::<false>(pos, checkers, Some(threats), list);
 }
 
 /// The legal captures and promotions in `pos`, en passant included: the
 /// moves a quiescence search tries. They come in the same order as in
 /// `legal_moves`, which only adds the other moves among them.
 pub fn legal_captures(pos: &Position) -> MoveList {
-    generate::<true>(pos)
+    let mut list = MoveList::new();
+    generate::<true>(pos, pos.checkers(), None, &mut list);
+    list
+}
+
+/// Replaces what is in `list` with the legal captures and promotions in
+/// `pos`, whose `checkers` are known.
+pub(crate) fn fill_legal_captures(pos: &Position, checkers: Bitboard, list: &mut MoveList) {
+    generate::<true>(pos, checkers, None, list);
+}
+
+/// Whether `mv` is legal in `pos`, whose `checkers` are known. The move may
+/// have been remembered from another position altogether. Quicker than
+/// generating all moves to look for it.
+pub(crate) fn is_legal(pos: &Position, mv: Move, checkers: Bitboard) -> bool {
+    let us = pos.side_to_move();
+    let (from, to) = (mv.from(), mv.to());
+    let ours = pos.occupied_by(us);
+    if !ours.contains(from) || (ours.contains(to) && mv.kind() != MoveKind::Castle) {
+        return false;
+    }
+    let Some(piece) = pos.piece_on(from) else {
+        return false;
+    };
+    let is_pawn = piece.piece_type() == PieceType::Pawn;
+    let occupied = pos.occupied();
+    let reach = match (mv.kind(), piece.piece_type()) {
+        (MoveKind::Normal, PieceType::Knight) => knight_attacks(from),
+        (MoveKind::Normal, PieceType::Bishop) => bishop_attacks(from, occupied),
+        (MoveKind::Normal, PieceType::Rook) => rook_attacks(from, occupied),
+        (MoveKind::Normal, PieceType::Queen) => queen_attacks(from, occupied),
+        (MoveKind::Normal, PieceType::King) => {
+            // Lifted off the board first, as in `king_moves`.
+            let theirs = pos.occupied_by(!us);
+            return king_attacks(from).contains(to)
+                && (pos.attackers_to(to, occupied.without(from)) & theirs).is_empty();
+        }
+        // Everything else is rare enough to be looked up, pawn moves aside.
+        _ if !is_pawn => return legal_moves(pos).contains(&mv),
+        (MoveKind::Normal | MoveKind::DoublePush, _) => {
+            let forward = |squares: Bitboard| match us {
+                Color::White => squares.north() & !occupied,
+                Color::Black => squares.south() & !occupied,
+            };
+            let one = forward(Bitboard::from_square(from));
+            if mv.kind() == MoveKind::DoublePush {
+                if from.rank().abs_diff(us.back_rank()) != 1 {
+                    return false;
+                }
+                forward(one)
+            } else if to.rank() == (!us).back_rank() {
+                return false; // that would be a promotion
+            } else {
+                one | (pawn_attacks(us, from) & occupied)
+            }
+        }
+        _ => return legal_moves(pos).contains(&mv),
+    };
+    if !reach.contains(to) || checkers.more_than_one() {
+        return false;
+    }
+    let king = pos.king_square(us);
+    let answers_check =
+        checkers.is_empty() || (between(king, checkers.lsb()) | checkers).contains(to);
+    answers_check
+        && (!queen_lines(king).contains(from)
+            || line(king, from).contains(to)
+            || !pinned_pieces(pos, king).contains(from))
 }
 
 /// Whether the side to move has any legal move. Usually answered without
-/// generating the moves: out of check, a knight or slider that is not pinned
-/// and has somewhere to go settles it.
+/// generating the moves: out of check, a pawn, knight or slider that is not
+/// pinned and has somewhere to go settles it.
 pub fn has_legal_move(pos: &Position) -> bool {
+    has_legal_move_given(pos, pos.checkers())
+}
+
+/// `has_legal_move` for a position whose `checkers` are known.
+pub(crate) fn has_legal_move_given(pos: &Position, checkers: Bitboard) -> bool {
     let us = pos.side_to_move();
-    if pos.checkers().is_empty() {
-        let pinned = pinned_pieces(pos, pos.king_square(us));
+    if checkers.is_empty() {
+        let king = pos.king_square(us);
+        // Pieces off the king's lines cannot be pinned, which spares finding
+        // out which ones are: a pawn among them that can step forward is
+        // enough.
+        let loose = pos.pieces_of(us, PieceType::Pawn) & !queen_lines(king);
+        let steps = match us {
+            Color::White => loose.north(),
+            Color::Black => loose.south(),
+        };
+        if !(steps & !pos.occupied()).is_empty() {
+            return true;
+        }
+        let pinned = pinned_pieces(pos, king);
         let free = !pos.occupied_by(us);
         let occupied = pos.occupied();
         let queens = pos.pieces_of(us, PieceType::Queen);
@@ -57,18 +156,25 @@ pub fn has_legal_move(pos: &Position) -> bool {
     !legal_moves(pos).is_empty()
 }
 
-/// The legal moves of `pos`, or only its captures and promotions if
-/// `TACTICAL` is set. A constant parameter, so that each kind is compiled
-/// on its own and the full generation pays nothing for the other.
-fn generate<const TACTICAL: bool>(pos: &Position) -> MoveList {
-    let mut list = MoveList::new();
+/// Fills `list` with the legal moves of `pos`, or only its captures and
+/// promotions if `TACTICAL` is set. A constant parameter, so that each kind is
+/// compiled on its own and the full generation pays nothing for the other.
+/// `threats` are the squares the opponent attacks, if known.
+fn generate<const TACTICAL: bool>(
+    pos: &Position,
+    checkers: Bitboard,
+    threats: Option<Bitboard>,
+    list: &mut MoveList,
+) {
+    list.clear();
     let us = pos.side_to_move();
     let king = pos.king_square(us);
-    let checkers = pos.checkers();
 
-    king_moves::<TACTICAL>(pos, king, &mut list);
+    // In check the known threats do not do: a slider that gives check also
+    // attacks the square behind the king.
+    king_moves::<TACTICAL>(pos, king, threats.filter(|_| checkers.is_empty()), list);
     if checkers.more_than_one() {
-        return list;
+        return;
     }
 
     // Where the other pieces may go: anywhere but onto our own pieces, or, in
@@ -87,12 +193,11 @@ fn generate<const TACTICAL: bool>(pos: &Position) -> MoveList {
         }
     };
 
-    piece_moves::<TACTICAL>(pos, &allowed, &mut list);
-    pawn_moves::<TACTICAL>(pos, &allowed, &mut list);
+    piece_moves::<TACTICAL>(pos, &allowed, list);
+    pawn_moves::<TACTICAL>(pos, &allowed, list);
     if checkers.is_empty() && !TACTICAL {
-        castling_moves(pos, king, &mut list);
+        castling_moves(pos, king, list);
     }
-    list
 }
 
 /// The squares a move may go to: any square, or with `TACTICAL` only those
@@ -105,11 +210,23 @@ fn destinations<const TACTICAL: bool>(pos: &Position) -> Bitboard {
     }
 }
 
-/// King steps to squares the opponent does not attack; with `TACTICAL`,
-/// captures only.
-fn king_moves<const TACTICAL: bool>(pos: &Position, king: Square, list: &mut MoveList) {
+/// King steps to squares the opponent does not attack, which are looked up
+/// in `threats` if that is given; with `TACTICAL`, captures only.
+fn king_moves<const TACTICAL: bool>(
+    pos: &Position,
+    king: Square,
+    threats: Option<Bitboard>,
+    list: &mut MoveList,
+) {
     let us = pos.side_to_move();
     let theirs = pos.occupied_by(!us);
+    if let Some(threats) = threats {
+        let steps = king_attacks(king) & !pos.occupied_by(us) & destinations::<TACTICAL>(pos);
+        for to in steps & !threats {
+            list.push(Move::new(king, to, MoveKind::Normal));
+        }
+        return;
+    }
     // Lift the king off the board first: a slider checking it along a line
     // also attacks the square behind it, which the king itself hides now.
     let without_king = pos.occupied().without(king);
@@ -124,22 +241,27 @@ fn king_moves<const TACTICAL: bool>(pos: &Position, king: Square, list: &mut Mov
 /// enemy slider that would otherwise attack the king.
 fn pinned_pieces(pos: &Position, king: Square) -> Bitboard {
     let us = pos.side_to_move();
-    let them = !us;
-    let queens = pos.pieces_of(them, PieceType::Queen);
-    // Enemy sliders on a line with the king, whatever stands in between.
-    let snipers = (rook_attacks(king, Bitboard::EMPTY)
-        & (pos.pieces_of(them, PieceType::Rook) | queens))
-        | (bishop_attacks(king, Bitboard::EMPTY)
-            & (pos.pieces_of(them, PieceType::Bishop) | queens));
+    lone_blockers(pos, king, !us) & pos.occupied_by(us)
+}
 
-    let mut pinned = Bitboard::EMPTY;
+/// The pieces, of either color, that stand alone between the king on `king`
+/// and a slider of `attacker` that would otherwise attack it.
+pub(super) fn lone_blockers(pos: &Position, king: Square, attacker: Color) -> Bitboard {
+    let queens = pos.pieces_of(attacker, PieceType::Queen);
+    // Sliders on a line with the king, whatever stands in between.
+    let snipers = (rook_attacks(king, Bitboard::EMPTY)
+        & (pos.pieces_of(attacker, PieceType::Rook) | queens))
+        | (bishop_attacks(king, Bitboard::EMPTY)
+            & (pos.pieces_of(attacker, PieceType::Bishop) | queens));
+
+    let mut alone = Bitboard::EMPTY;
     for sniper in snipers {
         let blockers = between(king, sniper) & pos.occupied();
-        if blockers.popcount() == 1 {
-            pinned |= blockers & pos.occupied_by(us);
+        if !blockers.more_than_one() {
+            alone |= blockers;
         }
     }
-    pinned
+    alone
 }
 
 /// Knight, bishop, rook and queen moves. `allowed` gives each piece's
@@ -410,6 +532,54 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(legal_captures(pos).to_vec(), expected, "{pos:?}");
+            });
+        }
+    }
+
+    /// Every value a move can have, legal somewhere or not.
+    fn all_moves() -> Vec<Move> {
+        (0..8 << 12).map(Move::from_bits).collect()
+    }
+
+    #[test]
+    fn single_moves_are_judged_as_in_the_whole_list() {
+        let all = all_moves();
+        let mut roots: Vec<Position> = TREES
+            .iter()
+            .map(|(fen, _)| Position::from_fen(fen).unwrap())
+            .collect();
+        // Chess960 castling, en passant that would expose the king, and checks.
+        for fen in [
+            "4k3/8/8/8/8/8/8/rR2K3 w B - 0 1",
+            "8/8/8/KPp4r/8/8/8/7k w - c6 0 1",
+            "8/8/8/2k5/3Pp3/8/8/4K3 b - d3 0 1",
+            "4k3/8/8/8/4r3/8/2n5/2R1K3 w - - 0 1",
+        ] {
+            roots.push(Position::from_fen(fen).unwrap());
+        }
+        for root in roots {
+            for_each_position(&root, 1, &mut |pos| {
+                let moves = legal_moves(pos);
+                let mut found = 0;
+                for &mv in &all {
+                    let legal = is_legal(pos, mv, pos.checkers());
+                    assert_eq!(legal, moves.contains(&mv), "{pos:?} {mv:?}");
+                    found += usize::from(legal);
+                }
+                assert_eq!(found, moves.len());
+            });
+        }
+    }
+
+    #[test]
+    fn known_threats_do_not_change_the_moves() {
+        let mut list = MoveList::new();
+        for (fen, depth) in TREES {
+            let root = Position::from_fen(fen).unwrap();
+            for_each_position(&root, depth, &mut |pos| {
+                let threats = pos.attacked_by(!pos.side_to_move());
+                fill_legal_moves(pos, pos.checkers(), threats, &mut list);
+                assert_eq!(list[..], legal_moves(pos)[..], "{pos:?}");
             });
         }
     }

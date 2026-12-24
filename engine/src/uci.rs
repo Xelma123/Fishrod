@@ -12,7 +12,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -22,12 +22,17 @@ use crate::movegen::legal_moves;
 use crate::nnue::{evaluate, load_network};
 use crate::play::{Style, with_think_time};
 use crate::search::strength::Strength;
-use crate::search::{Limits, Report, SearchState, TranspositionTable, mate_in, search};
+use crate::search::{Limits, Report, SearchState, TranspositionTable, mate_in, search_together};
 use crate::types::{Color, Move, MoveKind};
 
 /// Default and largest `Hash`: the transposition table's size, in MiB.
 const HASH_DEFAULT: u64 = 16;
 const HASH_MAX: u64 = 65_536;
+/// Largest `Threads`: how many threads search together. One by default.
+const THREADS_MAX: u64 = 256;
+/// Largest `MultiPV`: how many of the best moves an analysis shows. No position
+/// has more moves.
+const LINES_MAX: u64 = 218;
 /// Default and largest `Move Overhead`, in milliseconds: time kept in hand
 /// for the delay between the engine and the GUI's clock.
 const MOVE_OVERHEAD_DEFAULT: u64 = 10;
@@ -72,6 +77,8 @@ struct Uci<W> {
     /// game, the move played is drawn from those within this much of the
     /// best, so that games do not all open alike. 0 turns it off.
     variety: u32,
+    /// `MultiPV`: how many of the best moves to show, each with its line.
+    lines: usize,
     /// `UCI_LimitStrength`: play at the strength set by `UCI_Elo`.
     limit_strength: bool,
     /// `UCI_Elo`.
@@ -81,8 +88,9 @@ struct Uci<W> {
     /// Kept from one search to the next for the whole game; shared with the
     /// search thread.
     tt: Arc<TranspositionTable>,
-    /// Likewise; locked by the search thread while it runs.
-    state: Arc<Mutex<SearchState>>,
+    /// Likewise, one state for each of the `Threads`; locked by the search
+    /// while it runs.
+    states: Arc<Mutex<Vec<SearchState>>>,
     /// Shared with the search thread, which prints its own lines.
     out: Arc<Mutex<W>>,
     /// The running or finished search that has not been waited for yet.
@@ -143,6 +151,7 @@ impl<W: Write + Send + 'static> Uci<W> {
             move_overhead: MOVE_OVERHEAD_DEFAULT,
             think_time: THINK_TIME_DEFAULT,
             variety: VARIETY_DEFAULT,
+            lines: 1,
             limit_strength: false,
             elo: Strength::DEFAULT_ELO,
             game_log: None,
@@ -150,7 +159,7 @@ impl<W: Write + Send + 'static> Uci<W> {
                 TranspositionTable::new(HASH_DEFAULT as usize)
                     .expect("the default hash table fits in memory"),
             ),
-            state: Arc::new(Mutex::new(SearchState::new())),
+            states: Arc::new(Mutex::new(vec![SearchState::new()])),
             out: Arc::new(Mutex::new(out)),
             search: None,
         }
@@ -158,6 +167,10 @@ impl<W: Write + Send + 'static> Uci<W> {
 
     fn say(&self, line: impl Display) -> io::Result<()> {
         write_line(&self.out, line)
+    }
+
+    fn states(&self) -> MutexGuard<'_, Vec<SearchState>> {
+        self.states.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Carries out one command line.
@@ -176,10 +189,7 @@ impl<W: Write + Send + 'static> Uci<W> {
                 self.position = Position::startpos();
                 self.history.clear();
                 self.tt.clear();
-                self.state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clear();
+                self.states().iter_mut().for_each(SearchState::clear);
             }
             "position" => {
                 self.stop_search();
@@ -222,7 +232,9 @@ impl<W: Write + Send + 'static> Uci<W> {
         self.say(format_args!(
             "option name Hash type spin default {HASH_DEFAULT} min 1 max {HASH_MAX}"
         ))?;
-        self.say("option name Threads type spin default 1 min 1 max 1")?;
+        self.say(format_args!(
+            "option name Threads type spin default 1 min 1 max {THREADS_MAX}"
+        ))?;
         self.say(format_args!(
             "option name Move Overhead type spin default {MOVE_OVERHEAD_DEFAULT} min 0 max {MOVE_OVERHEAD_MAX}"
         ))?;
@@ -232,13 +244,16 @@ impl<W: Write + Send + 'static> Uci<W> {
         self.say(format_args!(
             "option name Variety type spin default {VARIETY_DEFAULT} min 0 max {VARIETY_MAX}"
         ))?;
+        self.say(format_args!(
+            "option name MultiPV type spin default 1 min 1 max {LINES_MAX}"
+        ))?;
         self.say("option name UCI_Chess960 type check default false")?;
         self.say("option name UCI_LimitStrength type check default false")?;
         self.say(format_args!(
             "option name UCI_Elo type spin default {} min {} max {}",
             Strength::DEFAULT_ELO,
             Strength::MIN_ELO,
-            Strength::MAX_ELO
+            Strength::LARGEST_SETTING
         ))?;
         self.say("option name EvalFile type string default <empty>")?;
         self.say("option name GameLog type string default <empty>")?;
@@ -263,7 +278,10 @@ impl<W: Write + Send + 'static> Uci<W> {
             variety: self.variety,
         };
         let plan = style.plan(&self.position, clock_limits, command.infinite);
-        let limits = plan.limits;
+        let limits = Limits {
+            lines: self.lines,
+            ..plan.limits
+        };
 
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -273,7 +291,9 @@ impl<W: Write + Send + 'static> Uci<W> {
         let chess960 = self.chess960;
         let game_log = self.game_log.clone();
         let tt = Arc::clone(&self.tt);
-        let state = Arc::clone(&self.state);
+        let states = Arc::clone(&self.states);
+        // The levels of reduced strength were measured with one thread.
+        let alone = self.limit_strength;
         let infinite = command.infinite;
         let unbounded = infinite
             || (limits.depth.is_none() && limits.nodes.is_none() && limits.hard_time.is_none());
@@ -281,20 +301,21 @@ impl<W: Write + Send + 'static> Uci<W> {
             // If the output is gone, so is the GUI: there is no one left to
             // tell, so write errors are ignored here.
             let start = Instant::now();
-            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut states = states.lock().unwrap_or_else(PoisonError::into_inner);
+            let threads = if alone { 1 } else { states.len() };
             let report = |report: &Report| {
                 let _ = write_line(&out, info_line(report, tt.hashfull(), chess960));
             };
-            let outcome = search(
+            let outcome = search_together(
                 &position,
                 &history,
                 limits,
                 &tt,
-                &mut state,
+                &mut states[..threads],
                 &thread_stop,
                 report,
             );
-            drop(state);
+            drop(states);
             let time = start.elapsed();
             // Seeded from the clock, so that games differ.
             let played = plan.pick(&outcome, position.key() ^ clock_seed());
@@ -416,11 +437,13 @@ impl<W: Write + Send + 'static> Uci<W> {
                 self.tt = Arc::new(table);
             }
             "threads" => {
-                parse_spin(&value, 1, 1)?;
+                let threads = parse_spin(&value, 1, THREADS_MAX)? as usize;
+                self.states().resize_with(threads, SearchState::new);
             }
             "move overhead" => self.move_overhead = parse_spin(&value, 0, MOVE_OVERHEAD_MAX)?,
             "think time" => self.think_time = parse_spin(&value, 0, THINK_TIME_MAX)?,
             "variety" => self.variety = parse_spin(&value, 0, VARIETY_MAX.into())? as u32,
+            "multipv" => self.lines = parse_spin(&value, 1, LINES_MAX)? as usize,
             "uci_chess960" => self.chess960 = parse_check(&value)?,
             "uci_limitstrength" => self.limit_strength = parse_check(&value)?,
             "uci_elo" => {
@@ -434,7 +457,9 @@ impl<W: Write + Send + 'static> Uci<W> {
                 load_network(parse_path(&value).as_deref())
                     .map_err(|err| format!("cannot use the network '{value}': {err}"))?;
                 self.tt.clear();
-                self.state = Arc::new(Mutex::new(SearchState::new()));
+                self.states().iter_mut().for_each(|state| {
+                    *state = SearchState::new();
+                });
             }
             "gamelog" => self.game_log = parse_path(&value),
             _ => return Err(format!("unknown option '{name}'")),
@@ -574,8 +599,11 @@ fn info_line(report: &Report, hashfull: usize, chess960: bool) -> String {
     let nps = u128::from(report.nodes) * 1000 / millis.max(1);
     let score = score_text(report.score);
     let pv: Vec<String> = report.pv.iter().map(|mv| mv.to_uci(chess960)).collect();
+    let line = report
+        .line
+        .map_or(String::new(), |line| format!(" multipv {line}"));
     format!(
-        "info depth {} score {score} nodes {} nps {nps} hashfull {hashfull} time {millis} pv {}",
+        "info depth {}{line} score {score} nodes {} nps {nps} hashfull {hashfull} time {millis} pv {}",
         report.depth,
         report.nodes,
         pv.join(" ")
@@ -641,9 +669,17 @@ mod tests {
         assert!(out.contains("\noption name Move Overhead type spin default 10 min 0 max 5000\n"));
         assert!(out.contains("\noption name Think Time type spin default 0 min 0 max 60000\n"));
         assert!(out.contains("\noption name Variety type spin default 0 min 0 max 100\n"));
+        assert!(out.contains("\noption name MultiPV type spin default 1 min 1 max 218\n"));
         assert!(out.contains("\noption name UCI_Chess960 type check default false\n"));
         assert!(out.contains("\noption name UCI_LimitStrength type check default false\n"));
-        assert!(out.contains("\noption name UCI_Elo type spin default 1500 min 500 max 2300\n"));
+        // Builds for tuning also take settings that spell out nodes and margin.
+        let largest = if cfg!(feature = "tune") {
+            u32::MAX
+        } else {
+            2300
+        };
+        let elo = format!("\noption name UCI_Elo type spin default 1500 min 500 max {largest}\n");
+        assert!(out.contains(&elo));
         assert!(out.contains("\noption name GameLog type string default <empty>\n"));
         assert!(out.ends_with("uciok\nreadyok\n"));
     }
@@ -794,24 +830,25 @@ mod tests {
         let (uci, out) = session(
             "setoption name UCI_Chess960 value true\n\
              setoption name Hash value 64\n\
-             setoption name Threads value 1\n\
+             setoption name Threads value 3\n\
              setoption name Move Overhead value 50",
         );
         assert!(uci.chess960);
+        assert_eq!(uci.states().len(), 3);
         assert_eq!(uci.move_overhead, 50);
         // 64 MiB of 8-byte entries.
         assert_eq!(uci.tt.capacity(), 64 << 17);
         assert_eq!(out, "");
 
         let (_, out) = session(
-            "setoption name Threads value 4\n\
+            "setoption name Threads value 257\n\
              setoption name Hash value 0\n\
              setoption name Ponder value true\n\
              setoption name UCI_Chess960 value maybe",
         );
         assert_eq!(
             out,
-            "info string 4 is outside 1..=1\n\
+            "info string 257 is outside 1..=256\n\
              info string 0 is outside 1..=65536\n\
              info string unknown option 'Ponder'\n\
              info string 'maybe' is not true or false\n"
@@ -874,6 +911,55 @@ mod tests {
             "{out}"
         );
         assert_eq!(out.matches("bestmove").count(), 1);
+    }
+
+    #[test]
+    fn an_analysis_can_show_several_lines() {
+        let (_, out) = session("setoption name MultiPV value 3\nposition startpos\ngo depth 5");
+        let last: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("info depth 5 "))
+            .collect();
+        assert_eq!(last.len(), 3, "{out}");
+        let mut moves = Vec::new();
+        for (index, line) in last.iter().enumerate() {
+            let number = format!("info depth 5 multipv {} score cp ", index + 1);
+            assert!(line.starts_with(&number), "{line}");
+            let pv = line.split(" pv ").nth(1).unwrap();
+            moves.push(pv.split(' ').next().unwrap());
+        }
+        assert!(moves[0] != moves[1] && moves[1] != moves[2] && moves[0] != moves[2]);
+        assert!(out.ends_with(&format!("bestmove {}\n", moves[0])), "{out}");
+
+        // No more lines than moves, and a single one goes without a number.
+        let (_, out) = session(
+            "setoption name MultiPV value 9\n\
+             position fen 7k/R7/8/8/8/8/8/1R4K1 b - - 0 1\ngo depth 2",
+        );
+        assert_eq!(out.matches("info depth 2 ").count(), 1, "{out}");
+        assert!(!out.contains("multipv"), "{out}");
+    }
+
+    #[test]
+    fn several_threads_search_together() {
+        let (_, out) = session("setoption name Threads value 3\nposition startpos\ngo depth 6");
+        assert!(out.contains("\ninfo depth 6 "), "{out}");
+        assert_eq!(out.matches("bestmove").count(), 1);
+        let mv = out.lines().last().unwrap().strip_prefix("bestmove ");
+        assert!(parse_move(&Position::startpos(), mv.unwrap(), false).is_some());
+
+        // At reduced strength one thread does all the work: the same nodes
+        // every time.
+        let weak = "setoption name UCI_LimitStrength value true\nposition startpos\ngo depth 4";
+        let (_, alone) = session(weak);
+        let (_, limited) = session(&format!("setoption name Threads value 3\n{weak}"));
+        let nodes = |out: &str| -> Vec<String> {
+            out.split(" nodes ")
+                .skip(1)
+                .map(|rest| rest.split(' ').next().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(nodes(&alone), nodes(&limited));
     }
 
     #[test]

@@ -12,7 +12,7 @@
 
 use super::position::Position;
 use crate::rng::Rng;
-use crate::types::{Color, Piece, Square};
+use crate::types::{Color, Move, Piece, Square};
 
 /// Seed of the key generator: the bytes of "zobrist!".
 const SEED: u64 = 0x5A6F_6272_6973_7421;
@@ -71,12 +71,9 @@ pub(super) fn piece_key(piece: Piece, sq: Square) -> u64 {
     KEYS.pieces[piece.index()][sq.index()]
 }
 
-/// Key part for a set of castling rights.
-pub(super) fn castling_key(rooks: &[Option<Square>; 4]) -> u64 {
-    rooks
-        .iter()
-        .flatten()
-        .fold(0, |key, rook| key ^ KEYS.castling[rook.index()])
+/// Key part for the right to castle with the rook on `rook`.
+pub(super) fn castling_rook_key(rook: Square) -> u64 {
+    KEYS.castling[rook.index()]
 }
 
 /// Key part for an available en passant capture on `sq`.
@@ -94,6 +91,21 @@ impl Position {
     /// The move counters are not part of it.
     pub fn key(&self) -> u64 {
         self.key
+    }
+
+    /// The key of the position after `mv`, foretold without playing the move.
+    /// Right for ordinary moves; for castling, promotions, en passant and
+    /// moves that change what is allowed next it may be off, so it only
+    /// serves to have memory fetched early.
+    pub(crate) fn likely_key_after(&self, mv: Move) -> u64 {
+        let mut key = self.key ^ black_to_move_key();
+        if let Some(piece) = self.piece_on(mv.from()) {
+            key ^= piece_key(piece, mv.from()) ^ piece_key(piece, mv.to());
+        }
+        if let Some(captured) = self.piece_on(mv.to()) {
+            key ^= piece_key(captured, mv.to());
+        }
+        key
     }
 
     /// A key of the pawns alone: equal for positions with the same pawns.
@@ -118,7 +130,9 @@ impl Position {
         if self.side_to_move == Color::Black {
             key ^= black_to_move_key();
         }
-        key ^= castling_key(&self.castling_rooks);
+        for rook in self.castling_rooks.into_iter().flatten() {
+            key ^= castling_rook_key(rook);
+        }
         if let Some(sq) = self.en_passant {
             key ^= en_passant_key(sq);
         }
@@ -131,7 +145,7 @@ mod tests {
     use super::*;
     use crate::board::position::part_index;
     use crate::movegen::legal_moves;
-    use crate::types::{Move, MoveKind};
+    use crate::types::MoveKind;
 
     /// Checks the incremental key against a fresh one at every node of the move tree.
     fn check_tree(pos: &Position, depth: u32) {
@@ -178,6 +192,18 @@ mod tests {
         ];
         for (fen, depth) in positions {
             check_tree(&Position::from_fen(fen).unwrap(), depth);
+        }
+    }
+
+    #[test]
+    fn keys_are_foretold() {
+        let fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w - - 0 1";
+        let pos = Position::from_fen(fen).unwrap();
+        for &mv in &legal_moves(&pos) {
+            // A double push can allow en passant, which changes the key.
+            if mv.kind() == MoveKind::Normal {
+                assert_eq!(pos.likely_key_after(mv), pos.make_move(mv).key());
+            }
         }
     }
 

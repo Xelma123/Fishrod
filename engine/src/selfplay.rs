@@ -22,8 +22,9 @@ use crate::types::Color;
 /// either side may have the first move that counts.
 const RANDOM_PLIES: usize = 8;
 /// An opening is played on only if the search scores it within this many
-/// centipawns of level.
-const MAX_OPENING_SCORE: i32 = 300;
+/// centipawns of level: games that are lopsided from the start have little to
+/// teach.
+const MAX_OPENING_SCORE: i32 = 150;
 /// The game is won once the score has been at least this high, in
 /// centipawns, for this many half-moves in a row.
 const WIN_SCORE: i32 = 1_500;

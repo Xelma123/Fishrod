@@ -64,6 +64,10 @@ impl Arrival {
         Some(Arrival { piece, to: mv.to() })
     }
 
+    pub(super) fn to(self) -> Square {
+        self.to
+    }
+
     fn index(self) -> usize {
         self.piece.index() * 64 + self.to.index()
     }
@@ -82,7 +86,6 @@ pub(super) struct Context {
 
 impl Context {
     /// Nothing known.
-    #[cfg(test)]
     pub(super) const NONE: Context = Context {
         before: [None; 2],
         threats: Bitboard::EMPTY,
@@ -98,6 +101,32 @@ impl Context {
 /// The scores of the moves that follow one given move, by piece and
 /// destination.
 type FollowUps = [[i16; 64]; 12];
+
+/// The follow-ups of no move at all.
+static NO_FOLLOW_UPS: FollowUps = [[0; 64]; 12];
+
+/// The part of the history that the quiet moves of one position look up.
+pub(super) struct QuietScores<'a> {
+    by_danger: &'a [[[i16; 64]; 64]; 4],
+    follow_ups: [&'a FollowUps; 2],
+    context: &'a Context,
+}
+
+impl QuietScores<'_> {
+    /// The score of the quiet move `mv` in `pos`: the sum of what is known
+    /// about it.
+    #[inline(always)]
+    pub(super) fn score(&self, pos: &Position, mv: Move) -> i32 {
+        let (from, to) = (mv.from().index(), mv.to().index());
+        let mut score = i32::from(self.by_danger[self.context.danger(mv)][from][to]);
+        if let Some(piece) = pos.piece_on(mv.from()) {
+            for follow_ups in self.follow_ups {
+                score += i32::from(follow_ups[piece.index()][to]);
+            }
+        }
+        score
+    }
+}
 
 /// The history scores of all moves.
 pub(super) struct History {
@@ -124,29 +153,30 @@ impl History {
         self.continuations.as_flattened_mut().fill([0; 64]);
     }
 
-    /// The score of the quiet move `mv` in `pos`: the sum of what is known
-    /// about it.
-    pub(super) fn quiet(&self, pos: &Position, mv: Move, context: &Context) -> i32 {
-        let quiets = &self.quiets[pos.side_to_move().index()][context.danger(mv)];
-        let mut score = i32::from(quiets[mv.from().index()][mv.to().index()]);
-        if let Some(piece) = pos.piece_on(mv.from()) {
-            for earlier in context.before.iter().flatten() {
-                let follow_ups = &self.continuations[earlier.index()];
-                score += i32::from(follow_ups[piece.index()][mv.to().index()]);
-            }
+    /// What is known about the quiet moves of `side` in `context`.
+    pub(super) fn quiets_of<'a>(&'a self, side: Color, context: &'a Context) -> QuietScores<'a> {
+        QuietScores {
+            by_danger: &self.quiets[side.index()],
+            follow_ups: context.before.map(|earlier| match earlier {
+                Some(earlier) => &self.continuations[earlier.index()],
+                None => &NO_FOLLOW_UPS,
+            }),
+            context,
         }
-        score
     }
 
-    /// Adds `bonus` to the scores of the quiet move `mv`.
-    pub(super) fn update_quiet(&mut self, pos: &Position, mv: Move, context: &Context, bonus: i32) {
-        let quiets = &mut self.quiets[pos.side_to_move().index()][context.danger(mv)];
+    /// The score of the quiet move `mv` in `pos`.
+    pub(super) fn quiet(&self, pos: &Position, mv: Move, context: &Context) -> i32 {
+        self.quiets_of(pos.side_to_move(), context).score(pos, mv)
+    }
+
+    /// Adds `bonus` to the scores of the quiet move `mv` of `piece`.
+    pub(super) fn update_quiet(&mut self, piece: Piece, mv: Move, context: &Context, bonus: i32) {
+        let quiets = &mut self.quiets[piece.color().index()][context.danger(mv)];
         learn(&mut quiets[mv.from().index()][mv.to().index()], bonus);
-        if let Some(piece) = pos.piece_on(mv.from()) {
-            for earlier in context.before.iter().flatten() {
-                let follow_ups = &mut self.continuations[earlier.index()];
-                learn(&mut follow_ups[piece.index()][mv.to().index()], bonus);
-            }
+        for earlier in context.before.iter().flatten() {
+            let follow_ups = &mut self.continuations[earlier.index()];
+            learn(&mut follow_ups[piece.index()][mv.to().index()], bonus);
         }
     }
 }
@@ -236,7 +266,7 @@ mod tests {
         let mv = quiet(Square::G1, Square::F3);
         let before = Context::NONE;
         for _ in 0..1000 {
-            history.update_quiet(&pos, mv, &before, history_bonus(20, 16, 2048));
+            history.update_quiet(Piece::WhiteKnight, mv, &before, history_bonus(20, 16, 2048));
         }
         let high = history.quiet(&pos, mv, &before);
         assert!(
@@ -247,7 +277,12 @@ mod tests {
         let passed = pos.make_null_move();
         assert_eq!(history.quiet(&passed, mv, &before), 0);
         for _ in 0..1000 {
-            history.update_quiet(&pos, mv, &before, -history_bonus(20, 16, 2048));
+            history.update_quiet(
+                Piece::WhiteKnight,
+                mv,
+                &before,
+                -history_bonus(20, 16, 2048),
+            );
         }
         let low = history.quiet(&pos, mv, &before);
         assert!(
@@ -270,7 +305,7 @@ mod tests {
             ..Context::NONE
         };
         let before = after_move(e4);
-        history.update_quiet(&after, reply, &before, 1000);
+        history.update_quiet(Piece::BlackPawn, reply, &before, 1000);
         // Known both by its squares and as an answer to 1.e4.
         assert_eq!(history.quiet(&after, reply, &before), 2000);
         let other = after_move(parse_move(&start, "d2d4", false).unwrap());

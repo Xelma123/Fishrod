@@ -23,6 +23,7 @@ pub mod types;
 pub mod uci;
 
 mod rng;
+mod simd;
 
 /// Engine name reported to user interfaces.
 pub const NAME: &str = "Fishrod";

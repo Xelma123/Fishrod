@@ -19,6 +19,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use super::MATE_BOUND;
+use crate::simd::prefetch;
 use crate::types::Move;
 
 /// How a stored score relates to the true score of its position.
@@ -129,6 +130,13 @@ impl TranspositionTable {
             .map(|cell| cell.load(Ordering::Relaxed))
             .find(|&raw| raw != EMPTY && Packed(raw).check() == check)
             .map(|raw| Packed(raw).unpack(ply))
+    }
+
+    /// Has the memory that `probe` and `store` need for the position with
+    /// `key` brought into the processor's cache, ahead of time.
+    #[inline(always)]
+    pub(crate) fn prefetch(&self, key: u64) {
+        prefetch(self.bucket(key));
     }
 
     /// Records the result of searching the position with `key` at `ply`.

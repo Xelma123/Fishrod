@@ -53,6 +53,27 @@ static BETWEEN: [[Bitboard; 64]; 64] = square_pair_table(false);
 /// For each pair of squares: the whole line through both, edge to edge.
 static LINE: [[Bitboard; 64]; 64] = square_pair_table(true);
 
+/// For each square: the rank, the file and the diagonals through it, without
+/// the square itself.
+static QUEEN_LINES: [Bitboard; 64] = queen_line_table();
+
+/// Builds `QUEEN_LINES`. Runs at compile time.
+const fn queen_line_table() -> [Bitboard; 64] {
+    let mut table = [Bitboard::EMPTY; 64];
+    let mut index = 0;
+    while index < 64 {
+        let from = Square::new(index as u8);
+        let mut d = 0;
+        while d < KING_STEPS.len() {
+            let (file_step, rank_step) = KING_STEPS[d];
+            table[index] = Bitboard(table[index].0 | ray(from, file_step, rank_step).0);
+            d += 1;
+        }
+        index += 1;
+    }
+    table
+}
+
 /// Builds the attack table of a piece that moves by fixed steps, leaving out
 /// steps that would leave the board. Runs at compile time.
 const fn leaper_table(steps: &[(i8, i8)]) -> [Bitboard; 64] {
@@ -133,6 +154,12 @@ pub fn line(a: Square, b: Square) -> Bitboard {
     LINE[a.index()][b.index()]
 }
 
+/// The squares on a rank, file or diagonal with `sq`: those a queen on it
+/// would attack on an empty board.
+pub fn queen_lines(sq: Square) -> Bitboard {
+    QUEEN_LINES[sq.index()]
+}
+
 /// Squares a pawn of `color` on `sq` attacks.
 ///
 /// Read the other way round, `pawn_attacks(!color, sq)` holds the squares from
@@ -189,6 +216,13 @@ mod tests {
             knight_attacks(S::E4),
             set(&[S::D6, S::F6, S::G5, S::G3, S::F2, S::D2, S::C3, S::C5])
         );
+    }
+
+    #[test]
+    fn queen_lines_are_a_queens_attacks_on_an_empty_board() {
+        for sq in Square::all() {
+            assert_eq!(queen_lines(sq), queen_attacks(sq, Bitboard::EMPTY));
+        }
     }
 
     #[test]

@@ -10,9 +10,10 @@
 //!
 //! The settings are ratings on the scale of the CCRL 40/4 list, so engine
 //! ratings, not human ones. Version 0.1.0 was measured against Stockfish's
-//! strength-limited mode, which is calibrated to that list; the tables here
-//! come from matches against version 0.1.0 at its various settings. Settings
-//! below 1300 were beyond Stockfish's range and are rougher.
+//! strength-limited mode, which is calibrated to that list; every later
+//! version is measured against the one before at its various settings, since
+//! a better evaluation or search is worth more nodes. Settings below 1300
+//! were beyond Stockfish's range and are rougher.
 
 use crate::rng::Rng;
 use crate::types::Move;
@@ -21,13 +22,13 @@ use crate::types::Move;
 /// increasing order. Between two points the budget is interpolated on a log
 /// scale, since each doubling of the budget adds about the same strength.
 const NODE_BUDGETS: [(u32, u64); 7] = [
-    (1370, 100),
-    (1480, 300),
-    (1600, 600),
-    (1720, 1_000),
-    (1960, 2_000),
-    (2110, 3_500),
-    (2390, 10_000),
+    (1420, 100),
+    (1545, 300),
+    (1715, 600),
+    (1900, 1_000),
+    (2115, 2_000),
+    (2280, 3_500),
+    (2425, 6_000),
 ];
 
 /// The setting from which the node budget alone sets the strength.
@@ -37,12 +38,12 @@ const NODES_FROM_ELO: u32 = NODE_BUDGETS[0].0;
 /// still be played, in centipawns, at (Elo, margin) points in increasing
 /// order, interpolated linearly in between.
 const MARGINS: [(u32, i32); 7] = [
-    (500, 270),
-    (650, 215),
-    (745, 150),
+    (500, 255),
+    (585, 215),
+    (735, 150),
     (910, 100),
-    (1190, 50),
-    (1340, 25),
+    (1245, 50),
+    (1380, 25),
     (NODES_FROM_ELO, 0),
 ];
 
@@ -145,16 +146,17 @@ mod tests {
     fn the_budget_follows_the_measurements() {
         let nodes = |elo| Strength::new(elo).nodes();
         // At the measured points, the measured budgets.
-        assert_eq!(nodes(1370), 100);
-        assert_eq!(nodes(1480), 300);
-        assert_eq!(nodes(1720), 1_000);
-        assert_eq!(nodes(1960), 2_000);
+        for (elo, budget) in NODE_BUDGETS {
+            if elo <= Strength::MAX_ELO {
+                assert_eq!(nodes(elo), budget);
+            }
+        }
         // Halfway between two points, the geometric mean.
-        assert_eq!(nodes(1840), 1_414);
+        assert_eq!(nodes(1630), 424);
         // The weakest settings keep the smallest budget; the strongest stays
         // below the last point.
         assert_eq!(nodes(Strength::MIN_ELO), 100);
-        assert!((3_500..10_000).contains(&nodes(2300)));
+        assert!((3_500..6_000).contains(&nodes(2300)));
         // More Elo never means fewer nodes.
         let budgets: Vec<u64> = (Strength::MIN_ELO..=2300).map(nodes).collect();
         assert!(budgets.windows(2).all(|w| w[0] <= w[1]));
@@ -163,10 +165,12 @@ mod tests {
     #[test]
     fn only_weak_settings_draw_their_moves() {
         let margin = |elo| Strength::new(elo).margin();
-        assert_eq!(margin(Strength::MIN_ELO), 270);
-        assert_eq!(margin(745), 150);
-        assert_eq!(margin(1050), 75);
-        assert_eq!(margin(NODES_FROM_ELO), 0);
+        assert_eq!(MARGINS[0].0, Strength::MIN_ELO);
+        for (elo, points) in MARGINS {
+            assert_eq!(margin(elo), points);
+        }
+        // In between, in proportion.
+        assert_eq!(margin(1077), 76);
         assert_eq!(margin(2300), 0);
         let margins: Vec<i32> = (Strength::MIN_ELO..=2300).map(margin).collect();
         assert!(margins.windows(2).all(|w| w[0] >= w[1]));
@@ -179,7 +183,7 @@ mod tests {
     fn choices_stay_within_the_margin() {
         let mv = |to| Move::new(Square::E2, to, MoveKind::Normal);
         let (good, close, blunder) = (mv(Square::E3), mv(Square::E4), mv(Square::D3));
-        let scores = [(good, 100), (close, 90), (blunder, -500)];
+        let scores = [(good, 100), (close, 20), (blunder, -500)];
         let mut rng = Rng::new(3);
 
         // A margin of 0 always plays the best move.

@@ -1,7 +1,7 @@
 //! Playing a move: copy-make.
 
 use super::position::{CastlingSide, Position, castling_index};
-use super::zobrist::{black_to_move_key, castling_key, en_passant_key};
+use super::zobrist::{black_to_move_key, castling_rook_key, en_passant_key};
 use crate::types::{Color, Move, MoveKind, Piece, PieceType, Square};
 
 impl Position {
@@ -71,18 +71,17 @@ impl Position {
 
         // Castling rights: a king move gives up both of its own; a rook that
         // leaves its square, or is captured on it, takes its right with it.
-        if self.piece_on(from) == Some(Piece::new(us, PieceType::King)) {
+        let king_moves = self.piece_on(from) == Some(Piece::new(us, PieceType::King));
+        for color in Color::ALL {
             for side in CastlingSide::ALL {
-                pos.castling_rooks[castling_index(us, side)] = None;
+                let index = castling_index(color, side);
+                if let Some(rook) = self.castling_rooks[index]
+                    && ((king_moves && color == us) || rook == from || rook == to)
+                {
+                    pos.castling_rooks[index] = None;
+                    pos.key ^= castling_rook_key(rook);
+                }
             }
-        }
-        for rook in &mut pos.castling_rooks {
-            if *rook == Some(from) || *rook == Some(to) {
-                *rook = None;
-            }
-        }
-        if pos.castling_rooks != self.castling_rooks {
-            pos.key ^= castling_key(&self.castling_rooks) ^ castling_key(&pos.castling_rooks);
         }
 
         pos.side_to_move = !us;
