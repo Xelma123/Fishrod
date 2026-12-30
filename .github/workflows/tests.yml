@@ -1,0 +1,42 @@
+# The checks that every change goes through: all tests, those of the web page
+# included, and formatting and lints.
+#
+# Runs on pull requests and on pushes to any branch. On the main branch and for
+# version tags the other workflows call it first, so that neither the website
+# nor a release is published while a test fails.
+
+name: Tests
+
+on:
+  push:
+    branches-ignore: [main, master]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Only reported: a new compiler may bring new lints at any time, which
+      # is no reason to hold back the website.
+      - name: Formatting and lints
+        continue-on-error: true
+        run: |
+          cargo fmt --check
+          cargo clippy --release --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --release --workspace
+
+      # Release builds let a number that grows too large wrap around in
+      # silence. Here it stops the test.
+      - name: Tests with checked arithmetic
+        run: cargo test --profile checked --workspace
+
+      - name: Tests of the web page
+        run: node --test web/tests/*.test.mjs
