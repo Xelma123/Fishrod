@@ -45,7 +45,12 @@
     </section>
 
     <aside class="panel" aria-label="Oyun bilgileri">
+      <div class="update" id="update" role="status" hidden>
+        <span>Yeni sürüm hazır.</span>
+        <button type="button" class="button" id="update-now">Yenile</button>
+      </div>
       <p class="status" id="status" role="status" aria-live="polite">Motor yükleniyor…</p>
+      <button type="button" class="button" id="retry" hidden>Yeniden dene</button>
 
       <ol class="moves" id="moves" aria-label="Hamleler"></ol>
 

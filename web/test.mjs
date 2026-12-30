@@ -2,7 +2,7 @@
 // uses. Build it first with tools/build-web.sh, then: node web/test.mjs
 //
 // Given the node count of the native `fishrod bench`, it also checks that
-// the WebAssembly build searches exactly the same: node web/test.mjs 162003
+// the WebAssembly build searches exactly the same: node web/test.mjs 3591886
 
 import { readFile } from "node:fs/promises";
 import { loadEngine } from "./www/fishrod.js";
@@ -31,6 +31,8 @@ check("new game", engine.command("newgame"), engine.command("newgame") === "ok")
 
 const bench = engine.command("bench");
 const expected = process.argv[2];
+// An empty argument means that the native bench failed.
+if (expected !== undefined) check("native bench count", expected, /^\d+$/.test(expected));
 check(
   expected ? `bench equals the native ${expected}` : "bench",
   bench,

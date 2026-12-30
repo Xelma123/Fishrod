@@ -75,7 +75,13 @@ python -m http.server 8000 --directory web/www
 
 Then open <http://localhost:8000>.
 
-On every push, a GitHub Actions workflow builds the web version, checks that it searches exactly like the native build, and publishes it on GitHub Pages. The page can be installed as an app from the browser and works without a connection.
+The page itself is plain JavaScript without dependencies. Its tests run in Node:
+
+```sh
+node --test web/tests/*.test.mjs
+```
+
+On every push to the main branch, a GitHub Actions workflow runs all tests, builds the web version, checks that it searches exactly like the native build, and publishes it on GitHub Pages. The page can be installed as an app from the browser and works without a connection.
 
 ## Testing
 

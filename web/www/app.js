@@ -1,531 +1,83 @@
-// Fishrod web: the board, the game, and the engine in a Web Worker.
-//
-// The engine decides everything about the rules: after every move the page
-// asks it for the position (legal moves, check, how the game stands, the
-// moves in algebraic notation) and draws that. The page itself only keeps
-// the list of moves played, in UCI notation, which is also what it saves.
+// The page: puts together the engine, the game and the board, and draws what
+// stands around the board.
 
-const THINK_MS = 3000;
-// The engine's move never appears sooner than this: the weaker levels
-// answer within milliseconds, which feels abrupt.
-const MIN_REPLY_MS = 600;
-const VARIETY_CP = 10;
+import { Board, COLOR_NAMES } from "./board.js";
+import { opposite } from "./chess.js";
+import { Engine } from "./engine.js";
+import { Game } from "./game.js";
+import { LEVELS, levelOf } from "./levels.js";
+import { pgnDate, writePgn } from "./pgn.js";
+
 const STORAGE_KEY = "fishrod.game.v1";
-
-// The engine's strength setting (UCI_Elo) for each level; 0 is full
-// strength. The settings are engine ratings, measured against Stockfish's
-// strength-limited mode; how strong they feel to people is still to be seen.
-const LEVELS = [
-  { id: "beginner", name: "Başlangıç", elo: 600, text: "Satrancı yeni öğrenenler için. Sık sık taş kaybeder." },
-  { id: "easy", name: "Kolay", elo: 1000, text: "Tek hamlelik tehditleri görür, ötesini pek göremez." },
-  { id: "medium", name: "Orta", elo: 1400, text: "Dikkatli oynar; zaman zaman hata yapar." },
-  { id: "hard", name: "Zor", elo: 1800, text: "Güçlü bir rakip; nadiren hata yapar." },
-  { id: "max", name: "Tam güç", elo: 0, text: "Motorun bütün gücü." },
-];
-
-const PIECE_NAMES = { K: "şah", Q: "vezir", R: "kale", B: "fil", N: "at", P: "piyon" };
 const PIECE_VALUES = { P: 1, N: 3, B: 3, R: 5, Q: 9, K: 0 };
-const FILES = "abcdefgh";
-
-class Cancelled extends Error {}
-
-// The engine, running in a Web Worker. A search cannot be interrupted, so
-// cancelling one replaces the worker with a fresh one.
-class Engine {
-  constructor() {
-    this.start();
-  }
-
-  start() {
-    this.worker = new Worker("engine-worker.js", { type: "module" });
-    this.nextId = 0;
-    this.pending = new Map();
-    this.worker.onmessage = ({ data }) => {
-      const request = this.pending.get(data.id);
-      if (!request) return;
-      this.pending.delete(data.id);
-      if (data.error) request.reject(new Error(data.error));
-      else request.resolve(data.answer);
-    };
-    this.worker.onerror = (event) => {
-      event.preventDefault();
-      this.failAll(new Error("Motor başlatılamadı."));
-    };
-  }
-
-  ask(command) {
-    return new Promise((resolve, reject) => {
-      const id = this.nextId++;
-      this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ id, command });
-    });
-  }
-
-  restart() {
-    this.worker.terminate();
-    this.failAll(new Cancelled());
-    this.start();
-  }
-
-  failAll(error) {
-    for (const request of this.pending.values()) request.reject(error);
-    this.pending.clear();
-  }
-}
-
-const engine = new Engine();
-
-const game = {
-  moves: [],
-  san: [],
-  board: new Array(64).fill(null),
-  turn: "w",
-  legal: [],
-  status: "ongoing",
-  check: false,
-  player: "w",
-  level: "medium",
-  orientation: "w",
-  resigned: false,
-  thinking: false,
-  ready: false,
-  error: null,
-  selected: null,
-};
-
-// Raised whenever what the page waits for no longer matters: a new game, a
-// move taken back. Answers that arrive for an older epoch are dropped.
-let epoch = 0;
 
 const $ = (id) => document.getElementById(id);
-const boardEl = $("board");
-const marksEl = $("marks");
-const squares = new Array(64);
+const capitalized = (text) => text[0].toLocaleUpperCase("tr") + text.slice(1);
+const colorName = (color) => capitalized(COLOR_NAMES[color]);
 
-// Arrows and circles drawn on the board: { from, to, color }, a circle when
-// `from` equals `to`. Not saved; a move or a left click clears them.
-let marks = [];
-// The mark being drawn with the right button, if any.
-let marking = null;
+const engine = new Engine();
+const game = new Game(engine, onChange);
+const board = new Board({ board: $("board"), marks: $("marks"), chooser: $("promotion") }, (move, animated) => {
+  animate = animated;
+  game.play(move);
+});
+// The color at the bottom of the board.
+let orientation = "w";
+// Whether the player's move should slide: not after dragging the piece there
+// by hand.
+let animate = true;
+// Whether the engine has loaded and answered.
+let loaded = false;
 
-// Squares and moves
-
-const squareName = (sq) => FILES[sq % 8] + (Math.floor(sq / 8) + 1);
-const squareIndex = (name) => FILES.indexOf(name[0]) + 8 * (Number(name[1]) - 1);
-const opposite = (color) => (color === "w" ? "b" : "w");
-const colorName = (color) => (color === "w" ? "Beyaz" : "Siyah");
-const level = () => LEVELS.find((l) => l.id === game.level) ?? LEVELS[2];
-
-function movesFrom(sq) {
-  const name = squareName(sq);
-  return game.legal.filter((move) => move.startsWith(name));
-}
-
-function movesBetween(from, to) {
-  const prefix = squareName(from) + squareName(to);
-  return game.legal.filter((move) => move.startsWith(prefix));
-}
-
-function parseBoard(fen) {
-  const board = new Array(64).fill(null);
-  const rows = fen.split(" ")[0].split("/");
-  rows.forEach((row, i) => {
-    const rank = 7 - i;
-    let file = 0;
-    for (const char of row) {
-      if (/\d/.test(char)) {
-        file += Number(char);
-      } else {
-        const color = char === char.toUpperCase() ? "w" : "b";
-        board[rank * 8 + file] = color + char.toUpperCase();
-        file++;
-      }
-    }
-  });
-  return board;
-}
-
-function parseState(answer) {
-  if (answer.startsWith("error ")) throw new Error(answer.slice(6));
-  const fields = {};
-  for (const line of answer.split("\n")) {
-    const space = line.indexOf(" ");
-    fields[line.slice(0, space)] = line.slice(space + 1);
-  }
-  return {
-    board: parseBoard(fields.fen),
-    turn: fields.turn,
-    check: fields.check === "1",
-    legal: fields.legal ? fields.legal.split(" ") : [],
-    status: fields.status,
-    san: fields.san ? fields.san.split(" ") : [],
-  };
-}
-
-// The game
-
-const isOver = () => game.resigned || game.status !== "ongoing";
-const playersTurn = () => game.turn === game.player;
-const canMove = () => game.ready && !game.thinking && !isOver() && playersTurn();
-const playerMoveCount = () =>
-  game.player === "w" ? Math.ceil(game.moves.length / 2) : Math.floor(game.moves.length / 2);
-
-async function refresh() {
-  const token = epoch;
-  const answer = await engine.ask("state " + game.moves.join(" "));
-  if (token !== epoch) throw new Cancelled();
-  Object.assign(game, parseState(answer));
-}
-
-// After the moves have changed: shows the new position, saves the game,
-// and lets the engine move when it is its turn.
-async function advance(animated) {
-  game.selected = null;
-  marks = [];
-  await refresh();
-  render(animated);
+function onChange({ moved = null, ended = false }) {
+  loaded ||= game.settled;
+  const isEngines = moved !== null && game.isPlayersTurn;
+  render(isEngines || animate ? moved : null);
+  if (moved !== null) animate = true;
+  if (game.failure) console.error(game.failure);
   save();
-  if (isOver()) {
-    showResult();
-  } else if (!playersTurn()) {
-    await engineMove();
-  }
-}
-
-async function engineMove() {
-  const token = epoch;
-  game.thinking = true;
-  render();
-  const seed = Math.floor(Math.random() * 2 ** 52);
-  const started = performance.now();
-  let answer;
-  try {
-    answer = await engine.ask(
-      `play ${THINK_MS} ${VARIETY_CP} ${level().elo} ${seed} ${game.moves.join(" ")}`
-    );
-    const wait = MIN_REPLY_MS - (performance.now() - started);
-    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-  } finally {
-    if (token === epoch) game.thinking = false;
-  }
-  if (token !== epoch) throw new Cancelled();
-  const move = answer.split(" ")[1];
-  if (!answer.startsWith("bestmove ") || move === "0000") throw new Error(answer);
-  game.moves.push(move);
-  await advance(move);
-}
-
-function run(task) {
-  task().catch((error) => {
-    if (error instanceof Cancelled) return;
-    console.error(error);
-    game.error = "Bir hata oluştu. Sayfayı yenileyip tekrar dene.";
-    game.thinking = false;
-    render();
-  });
-}
-
-function playMove(move, animated) {
-  game.moves.push(move);
-  run(() => advance(animated ? move : null));
-}
-
-function cancelEngine() {
-  epoch++;
-  if (game.thinking) {
-    engine.restart();
-    game.thinking = false;
-  }
-}
-
-function newGame(color, levelId) {
-  cancelEngine();
-  engine.ask("newgame").catch(() => {});
-  game.moves = [];
-  game.player = color === "random" ? (Math.random() < 0.5 ? "w" : "b") : color;
-  game.level = levelId;
-  game.orientation = game.player;
-  game.resigned = false;
-  game.error = null;
-  buildBoard();
-  run(() => advance(null));
-}
-
-function takeBack() {
-  if (playerMoveCount() === 0) return;
-  cancelEngine();
-  game.resigned = false;
-  // Back to the player's turn, before the player's last move.
-  do {
-    game.moves.pop();
-  } while (game.moves.length > 0 && (game.moves.length % 2 === 0 ? "w" : "b") !== game.player);
-  run(() => advance(null));
-}
-
-function resign() {
-  cancelEngine();
-  game.resigned = true;
-  save();
-  render();
-  showResult();
-}
-
-// The result of a finished game: a title, a sentence and the PGN result.
-function result() {
-  const won = (color) => (color === "w" ? "1-0" : "0-1");
-  if (game.resigned) {
-    return { title: "Teslim oldun", text: "Fishrod kazandı.", pgn: won(opposite(game.player)) };
-  }
-  switch (game.status) {
-    case "checkmate": {
-      const winner = opposite(game.turn);
-      return winner === game.player
-        ? { title: "Mat ettin", text: "Tebrikler, Fishrod'u yendin.", pgn: won(winner) }
-        : { title: "Mat oldun", text: "Fishrod kazandı.", pgn: won(winner) };
-    }
-    case "stalemate":
-      return { title: "Pat", text: "Sırası gelen taraf şah altında değil ama oynayacak hamlesi yok. Oyun berabere.", pgn: "1/2-1/2" };
-    case "fifty":
-      return { title: "50 hamle kuralı", text: "Son 50 hamlede taş alınmadı, piyon oynanmadı. Oyun berabere.", pgn: "1/2-1/2" };
-    case "repetition":
-      return { title: "Üç kez tekrar", text: "Aynı pozisyon üçüncü kez oluştu. Oyun berabere.", pgn: "1/2-1/2" };
-    case "material":
-      return { title: "Yetersiz materyal", text: "İki tarafın da mat edecek kadar taşı kalmadı. Oyun berabere.", pgn: "1/2-1/2" };
-    default:
-      return null;
-  }
-}
-
-function pgn() {
-  const outcome = result();
-  const date = new Date();
-  const pad = (n) => String(n).padStart(2, "0");
-  const name = (color) => (color === game.player ? "Sen" : `Fishrod (${level().name})`);
-  const headers = [
-    ["Event", "Fishrod'a karşı"],
-    ["Site", location.host || "Fishrod"],
-    ["Date", `${date.getFullYear()}.${pad(date.getMonth() + 1)}.${pad(date.getDate())}`],
-    ["White", name("w")],
-    ["Black", name("b")],
-    ["Result", outcome ? outcome.pgn : "*"],
-  ];
-  const tokens = [];
-  game.san.forEach((san, i) => {
-    if (i % 2 === 0) tokens.push(`${i / 2 + 1}.`);
-    tokens.push(san);
-  });
-  tokens.push(outcome ? outcome.pgn : "*");
-  const lines = [];
-  let line = "";
-  for (const token of tokens) {
-    if (line && line.length + token.length + 1 > 80) {
-      lines.push(line);
-      line = token;
-    } else {
-      line = line ? `${line} ${token}` : token;
-    }
-  }
-  lines.push(line);
-  return headers.map(([key, value]) => `[${key} "${value}"]`).join("\n") + "\n\n" + lines.join("\n") + "\n";
-}
-
-async function copyPgn() {
-  const text = pgn();
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.append(area);
-    area.select();
-    document.execCommand("copy");
-    area.remove();
-  }
-  toast("PGN panoya kopyalandı.");
-}
-
-// Saving: the game survives closing the page.
-
-function save() {
-  try {
-    localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify({
-        moves: game.moves,
-        player: game.player,
-        level: game.level,
-        orientation: game.orientation,
-        resigned: game.resigned,
-      })
-    );
-  } catch {
-    // Private browsing or full storage: the game just will not be kept.
-  }
-}
-
-function load() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    if (!saved || !Array.isArray(saved.moves)) return;
-    game.moves = saved.moves.filter((move) => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(move));
-    game.player = saved.player === "b" ? "b" : "w";
-    game.level = LEVELS.some((l) => l.id === saved.level) ? saved.level : "medium";
-    game.orientation = saved.orientation === "b" ? "b" : "w";
-    game.resigned = saved.resigned === true;
-  } catch {
-    // Nothing usable saved: start fresh.
-  }
+  if (ended) showResult();
 }
 
 // Drawing
 
-function buildBoard() {
-  boardEl.replaceChildren();
-  const whiteBelow = game.orientation === "w";
-  for (let row = 0; row < 8; row++) {
-    for (let col = 0; col < 8; col++) {
-      const file = whiteBelow ? col : 7 - col;
-      const rank = whiteBelow ? 7 - row : row;
-      const sq = rank * 8 + file;
-      const el = document.createElement("div");
-      el.className = (file + rank) % 2 === 0 ? "square dark" : "square";
-      el.setAttribute("role", "gridcell");
-      if (col === 0) el.append(coordinate("coord-rank", rank + 1));
-      if (row === 7) el.append(coordinate("coord-file", FILES[file]));
-      squares[sq] = el;
-      boardEl.append(el);
-    }
-  }
-}
-
-function coordinate(className, text) {
-  const span = document.createElement("span");
-  span.className = `coord ${className}`;
-  span.textContent = text;
-  return span;
-}
-
-function render(animated) {
-  renderBoard(animated);
-  renderMarks();
+function render(moved = null) {
+  const { fen, board: pieces, legal, turn, check } = game.position;
+  board.show({
+    fen,
+    pieces,
+    legal,
+    movable: game.canMove ? game.player : null,
+    last: game.moves.at(-1) ?? null,
+    checked: check ? pieces.indexOf(turn + "K") : null,
+    orientation,
+    moved,
+  });
   renderPlayers();
   renderMoves();
   renderStatus();
-  renderButtons();
-}
-
-function renderBoard(animated) {
-  const last = game.moves.at(-1);
-  const lastSquares = last ? [squareIndex(last.slice(0, 2)), squareIndex(last.slice(2, 4))] : [];
-  const targets = new Set(
-    game.selected === null ? [] : movesFrom(game.selected).map((move) => squareIndex(move.slice(2, 4)))
-  );
-  const king = game.board.indexOf(game.turn + "K");
-
-  for (let sq = 0; sq < 64; sq++) {
-    const el = squares[sq];
-    const piece = game.board[sq];
-    el.classList.toggle("last", lastSquares.includes(sq));
-    el.classList.toggle("selected", sq === game.selected);
-    el.classList.toggle("check", game.check && sq === king);
-    el.classList.toggle("target", targets.has(sq));
-    el.classList.toggle("occupied", piece !== null);
-    el.setAttribute(
-      "aria-label",
-      piece ? `${squareName(sq)}, ${colorName(piece[0]).toLowerCase()} ${PIECE_NAMES[piece[1]]}` : squareName(sq)
-    );
-
-    let img = el.querySelector(".piece");
-    if (!piece) {
-      img?.remove();
-      continue;
-    }
-    if (!img) {
-      img = document.createElement("img");
-      img.className = "piece";
-      img.alt = "";
-      img.draggable = false;
-      el.append(img);
-    }
-    const src = `pieces/${piece}.svg`;
-    if (img.getAttribute("src") !== src) img.setAttribute("src", src);
-  }
-
-  if (animated) slide(squareIndex(animated.slice(0, 2)), squareIndex(animated.slice(2, 4)));
-}
-
-// The centre of a square in board units: the board is 8 by 8, top left 0, 0.
-function squareCenter(sq) {
-  const whiteBelow = game.orientation === "w";
-  const file = sq % 8;
-  const rank = Math.floor(sq / 8);
-  return [(whiteBelow ? file : 7 - file) + 0.5, (whiteBelow ? 7 - rank : rank) + 0.5];
-}
-
-function svgElement(tag, attributes) {
-  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
-  for (const [name, value] of Object.entries(attributes)) el.setAttribute(name, value);
-  return el;
-}
-
-function markElement({ from, to, color }) {
-  const group = svgElement("g", { class: `mark ${color}` });
-  const [x1, y1] = squareCenter(from);
-  if (from === to) {
-    group.append(svgElement("circle", { cx: x1, cy: y1, r: 0.46, "stroke-width": 0.07 }));
-    return group;
-  }
-  // A shaft from the centre of one square and a head ending at the centre
-  // of the other.
-  const [x2, y2] = squareCenter(to);
-  const length = Math.hypot(x2 - x1, y2 - y1);
-  const [dx, dy] = [(x2 - x1) / length, (y2 - y1) / length];
-  const [headLength, headWidth] = [0.42, 0.24];
-  const [bx, by] = [x2 - dx * headLength, y2 - dy * headLength];
-  group.append(
-    svgElement("line", { x1, y1, x2: bx, y2: by, "stroke-width": 0.16 }),
-    svgElement("polygon", {
-      points: `${x2},${y2} ${bx - dy * headWidth},${by + dx * headWidth} ${bx + dy * headWidth},${by - dx * headWidth}`,
-    })
-  );
-  return group;
-}
-
-function renderMarks() {
-  const shown = marking && marking.to !== null ? [...marks, marking] : marks;
-  marksEl.replaceChildren(...shown.map(markElement));
-}
-
-// Slides the piece that has just arrived on `to` from `from`.
-function slide(from, to) {
-  const img = squares[to].querySelector(".piece");
-  if (!img || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  const a = squares[from].getBoundingClientRect();
-  const b = squares[to].getBoundingClientRect();
-  img.classList.remove("moving");
-  img.style.transform = `translate(${a.left - b.left}px, ${a.top - b.top}px)`;
-  img.getBoundingClientRect(); // apply the start position before moving on
-  img.classList.add("moving");
-  img.style.transform = "";
-  img.addEventListener("transitionend", () => img.classList.remove("moving"), { once: true });
+  $("take-back").disabled = !game.canTakeBack;
+  $("resign").disabled = !game.canResign || game.failure !== null;
+  $("copy-pgn").disabled = game.position.san.length === 0;
+  $("retry").hidden = game.failure === null || game.failure.reason === "unsupported";
 }
 
 function renderPlayers() {
   const counts = { w: {}, b: {} };
-  let material = { w: 0, b: 0 };
-  for (const piece of game.board) {
+  const material = { w: 0, b: 0 };
+  for (const piece of game.position.board) {
     if (!piece) continue;
-    counts[piece[0]][piece[1]] = (counts[piece[0]][piece[1]] ?? 0) + 1;
-    material[piece[0]] += PIECE_VALUES[piece[1]];
+    const [color, type] = piece;
+    counts[color][type] = (counts[color][type] ?? 0) + 1;
+    material[color] += PIECE_VALUES[type];
   }
-  const sides = { "player-bottom": game.orientation, "player-top": opposite(game.orientation) };
+  const sides = { "player-bottom": orientation, "player-top": opposite(orientation) };
   for (const [id, color] of Object.entries(sides)) {
     const el = $(id);
     const isPlayer = color === game.player;
+    const level = isPlayer ? "" : ` · ${levelOf(game.level).name}`;
     el.querySelector(".name").textContent = isPlayer ? "Sen" : "Fishrod";
-    el.querySelector(".tag").textContent = isPlayer ? colorName(color) : `${colorName(color)} · ${level().name}`;
+    el.querySelector(".tag").textContent = colorName(color) + level;
     el.querySelector(".thinking").hidden = isPlayer || !game.thinking;
 
     // The pieces this side has more of than the opponent, shown as the
@@ -555,231 +107,119 @@ function renderPlayers() {
 
 function renderMoves() {
   const list = $("moves");
-  list.replaceChildren();
-  if (game.san.length === 0) {
+  const { san } = game.position;
+  if (san.length === 0) {
     const empty = document.createElement("li");
     empty.className = "moves-empty";
     empty.textContent = game.player === "w" ? "İlk hamle senin." : "İlk hamle Fishrod'un.";
-    list.append(empty);
+    list.replaceChildren(empty);
     return;
   }
-  for (let i = 0; i < game.san.length; i += 2) {
+  const span = (className, text) => {
+    const el = document.createElement("span");
+    el.className = className;
+    el.textContent = text;
+    return el;
+  };
+  const rows = [];
+  for (let i = 0; i < san.length; i += 2) {
     const row = document.createElement("li");
-    const number = document.createElement("span");
-    number.className = "number";
-    number.textContent = `${i / 2 + 1}.`;
-    row.append(number);
-    for (const j of [i, i + 1]) {
-      const move = document.createElement("span");
-      move.className = j === game.san.length - 1 ? "move current" : "move";
-      move.textContent = game.san[j] ?? "";
-      row.append(move);
-    }
-    list.append(row);
+    row.append(span("number", `${i / 2 + 1}.`));
+    for (const j of [i, i + 1]) row.append(span(j === san.length - 1 ? "move current" : "move", san[j] ?? ""));
+    rows.push(row);
   }
+  list.replaceChildren(...rows);
   list.scrollTop = list.scrollHeight;
 }
 
+const FAILURES = {
+  load: "Motor indirilemedi. İnternet bağlantını kontrol edip yeniden dene.",
+  unsupported: "Bu tarayıcı Fishrod'u çalıştıramıyor. Tarayıcını güncelleyip yeniden dene.",
+};
+
+// What to say about the game, or null to leave it at what was said last: the
+// new position takes the engine a moment, which is not worth mentioning.
+function statusText() {
+  if (game.failure) return FAILURES[game.failure.reason] ?? "Motor durdu. Oyunun duruyor; yeniden dene.";
+  if (game.isOver) return `${resultTexts().title} · ${game.result.code}`;
+  if (game.thinking) return "Fishrod düşünüyor…";
+  if (!game.settled) return loaded ? null : "Motor yükleniyor…";
+  const answer = game.moves.length > 0 && game.isPlayersTurn ? `Fishrod: ${game.position.san.at(-1)}. ` : "";
+  return `${answer}${game.position.check ? "Şah! " : ""}Sıra sende.`;
+}
+
 function renderStatus() {
-  const outcome = isOver() ? result() : null;
-  let text;
-  if (game.error) text = game.error;
-  else if (!game.ready) text = "Motor yükleniyor…";
-  else if (outcome) text = `${outcome.title} · ${outcome.pgn}`;
-  else if (game.thinking) text = "Fishrod düşünüyor…";
-  else if (playersTurn()) text = game.check ? "Şah! Sıra sende." : "Sıra sende.";
-  else text = "Fishrod'un sırası.";
-  $("status").textContent = text;
+  const text = statusText();
+  // Only when it changes, since screen readers read every change out.
+  if (text !== null && $("status").textContent !== text) $("status").textContent = text;
 }
 
-function renderButtons() {
-  $("take-back").disabled = !game.ready || playerMoveCount() === 0;
-  $("resign").disabled = !game.ready || isOver();
-  $("copy-pgn").disabled = game.moves.length === 0;
+// How the game ended, in words.
+function resultTexts() {
+  const { reason, winner } = game.result;
+  const youWon = winner === game.player;
+  const texts = {
+    resigned: ["Teslim oldun", "Fishrod kazandı."],
+    checkmate: youWon ? ["Mat ettin", "Tebrikler, Fishrod'u yendin."] : ["Mat oldun", "Fishrod kazandı."],
+    stalemate: ["Pat", "Sırası gelen taraf şah altında değil ama oynayacak hamlesi yok. Oyun berabere."],
+    fifty: ["50 hamle kuralı", "Son 50 hamlede taş alınmadı, piyon oynanmadı. Oyun berabere."],
+    repetition: ["Üç kez tekrar", "Aynı pozisyon üçüncü kez oluştu. Oyun berabere."],
+    material: ["Yetersiz materyal", "İki tarafın da mat edecek kadar taşı kalmadı. Oyun berabere."],
+  };
+  const [title, text] = texts[reason];
+  return { title, text };
 }
 
-// Moving pieces: tap a piece and then a square, or drag it.
+// Saving: the game survives closing the page.
 
-let drag = null;
-
-function squareAt(x, y) {
-  const rect = boardEl.getBoundingClientRect();
-  if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) return null;
-  const col = Math.floor(((x - rect.left) / rect.width) * 8);
-  const row = Math.floor(((y - rect.top) / rect.height) * 8);
-  const whiteBelow = game.orientation === "w";
-  const file = whiteBelow ? col : 7 - col;
-  const rank = whiteBelow ? 7 - row : row;
-  return rank * 8 + file;
-}
-
-function tryMove(from, to, animated) {
-  const moves = movesBetween(from, to);
-  if (moves.length === 0) return false;
-  if (moves.length > 1) {
-    showPromotion(from, to);
-  } else {
-    game.selected = null;
-    playMove(moves[0], animated);
-  }
-  return true;
-}
-
-// Marks: the right button draws an arrow from the square where it is pressed
-// to the one where it is let go, or a circle when both are the same. Shift
-// draws in red, Alt or Ctrl in blue; drawing a mark again removes it.
-
-function markColor(event) {
-  if (event.shiftKey) return "red";
-  if (event.altKey || event.ctrlKey || event.metaKey) return "blue";
-  return "green";
-}
-
-function startMark(event) {
-  const sq = squareAt(event.clientX, event.clientY);
-  if (sq === null) return;
-  event.preventDefault();
-  marking = { from: sq, to: sq, color: markColor(event), id: event.pointerId };
+function save() {
   try {
-    boardEl.setPointerCapture(event.pointerId);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...game.save(), orientation }));
   } catch {
-    // As for dragging pieces: the mark ends on the next event.
-  }
-  renderMarks();
-}
-
-function endMark(keep) {
-  const { from, to, color } = marking;
-  marking = null;
-  if (keep && to !== null) {
-    const i = marks.findIndex((mark) => mark.from === from && mark.to === to);
-    if (i < 0) marks.push({ from, to, color });
-    else if (marks[i].color === color) marks.splice(i, 1);
-    else marks[i] = { from, to, color };
-  }
-  renderMarks();
-}
-
-function onPointerDown(event) {
-  if (event.button === 2) {
-    startMark(event);
-    return;
-  }
-  if (!event.isPrimary || event.button > 0) return;
-  if (marks.length > 0) {
-    marks = [];
-    renderMarks();
-  }
-  hidePromotion();
-  const sq = squareAt(event.clientX, event.clientY);
-  if (sq === null || !canMove()) return;
-  event.preventDefault();
-
-  if (game.selected !== null && game.selected !== sq && tryMove(game.selected, sq, true)) return;
-
-  const piece = game.board[sq];
-  if (piece && piece[0] === game.player) {
-    const wasSelected = game.selected === sq;
-    game.selected = sq;
-    renderBoard();
-    drag = { from: sq, x: event.clientX, y: event.clientY, id: event.pointerId, active: false, wasSelected };
-    try {
-      boardEl.setPointerCapture(event.pointerId);
-    } catch {
-      // The pointer is already gone; the drag simply ends on the next event.
-    }
-  } else if (game.selected !== null) {
-    game.selected = null;
-    renderBoard();
+    // Private browsing or full storage: the game just will not be kept.
   }
 }
 
-function onPointerMove(event) {
-  if (marking && event.pointerId === marking.id) {
-    const over = squareAt(event.clientX, event.clientY);
-    if (over !== marking.to) {
-      marking.to = over;
-      renderMarks();
-    }
-    return;
-  }
-  if (!drag || event.pointerId !== drag.id) return;
-  if (!drag.active) {
-    if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
-    drag.active = true;
-    const img = squares[drag.from].querySelector(".piece");
-    const size = squares[drag.from].getBoundingClientRect().width;
-    drag.ghost = img.cloneNode();
-    drag.ghost.className = "ghost";
-    drag.ghost.style.width = drag.ghost.style.height = `${size}px`;
-    document.body.append(drag.ghost);
-    img.classList.add("lifted");
-  }
-  drag.ghost.style.left = `${event.clientX}px`;
-  drag.ghost.style.top = `${event.clientY}px`;
-  const over = squareAt(event.clientX, event.clientY);
-  if (drag.hover !== over) {
-    if (drag.hover != null) squares[drag.hover].classList.remove("hover");
-    if (over != null) squares[over].classList.add("hover");
-    drag.hover = over;
+function saved() {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_KEY));
+  } catch {
+    return null;
   }
 }
 
-function endDrag(event, dropped) {
-  if (!drag || event.pointerId !== drag.id) return;
-  const current = drag;
-  drag = null;
-  if (current.hover != null) squares[current.hover].classList.remove("hover");
-  squares[current.from].querySelector(".piece")?.classList.remove("lifted");
-  current.ghost?.remove();
-  if (!dropped) return;
+// PGN
 
-  if (current.active) {
-    const to = squareAt(event.clientX, event.clientY);
-    if (to !== null && to !== current.from) tryMove(current.from, to, false);
-  } else if (current.wasSelected) {
-    // A second tap on the selected piece puts it back down.
-    game.selected = null;
-    renderBoard();
-  }
+function pgn() {
+  const name = (color) => (color === game.player ? "Sen" : `Fishrod (${levelOf(game.level).name})`);
+  const code = game.result?.code ?? "*";
+  const tags = [
+    ["Event", "Fishrod'a karşı"],
+    ["Site", location.host || "Fishrod"],
+    ["Date", pgnDate(game.date)],
+    ["Round", "-"],
+    ["White", name("w")],
+    ["Black", name("b")],
+    ["Result", code],
+  ];
+  return writePgn(tags, game.position.san, code);
 }
 
-// Promotion: a column of four pieces over the promotion square.
-
-function showPromotion(from, to) {
-  const chooser = $("promotion");
-  const whiteBelow = game.orientation === "w";
-  const file = to % 8;
-  const rank = Math.floor(to / 8);
-  const col = whiteBelow ? file : 7 - file;
-  const atTop = (whiteBelow ? 7 - rank : rank) === 0;
-  chooser.style.left = `${col * 12.5}%`;
-  chooser.style.top = atTop ? "0" : "auto";
-  chooser.style.bottom = atTop ? "auto" : "0";
-  chooser.replaceChildren();
-  const order = atTop ? ["q", "n", "r", "b"] : ["b", "r", "n", "q"];
-  for (const letter of order) {
-    const button = document.createElement("button");
-    button.type = "button";
-    const type = letter.toUpperCase();
-    button.setAttribute("aria-label", PIECE_NAMES[type]);
-    const img = document.createElement("img");
-    img.src = `pieces/${game.player}${type}.svg`;
-    img.alt = "";
-    button.append(img);
-    button.addEventListener("click", () => {
-      hidePromotion();
-      game.selected = null;
-      playMove(squareName(from) + squareName(to) + letter, true);
-    });
-    chooser.append(button);
+async function copyPgn() {
+  const text = pgn();
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    document.execCommand("copy");
+    area.remove();
   }
-  chooser.hidden = false;
-  chooser.querySelector("button").focus();
-}
-
-function hidePromotion() {
-  $("promotion").hidden = true;
+  toast("PGN panoya kopyalandı.");
 }
 
 // Dialogs and messages
@@ -791,11 +231,16 @@ function openNewGame() {
   $("new-game-dialog").showModal();
 }
 
+function newGame(color, level) {
+  const player = color === "random" ? (Math.random() < 0.5 ? "w" : "b") : color;
+  orientation = player;
+  game.begin({ player, level });
+}
+
 function showResult() {
-  const outcome = result();
-  if (!outcome) return;
-  $("result-title").textContent = outcome.title;
-  $("result-text").textContent = outcome.text;
+  const { title, text } = resultTexts();
+  $("result-title").textContent = title;
+  $("result-text").textContent = text;
   const dialog = $("result-dialog");
   if (!dialog.open) dialog.showModal();
 }
@@ -810,13 +255,13 @@ function toast(text) {
 }
 
 function buildLevels() {
-  const container = $("levels");
-  for (const l of LEVELS) {
+  for (const level of LEVELS) {
     const label = document.createElement("label");
-    label.innerHTML = `<input type="radio" name="level" value="${l.id}"><span><strong></strong><small></small></span>`;
-    label.querySelector("strong").textContent = l.name;
-    label.querySelector("small").textContent = l.text;
-    container.append(label);
+    label.innerHTML = '<input type="radio" name="level"><span><strong></strong><small></small></span>';
+    label.querySelector("input").value = level.id;
+    label.querySelector("strong").textContent = level.name;
+    label.querySelector("small").textContent = level.text;
+    $("levels").append(label);
   }
 }
 
@@ -824,48 +269,28 @@ function buildLevels() {
 let resignTimer;
 function onResign() {
   const button = $("resign");
-  if (button.classList.contains("confirm")) {
-    clearTimeout(resignTimer);
-    button.classList.remove("confirm");
-    button.textContent = "Teslim ol";
-    resign();
-    return;
-  }
-  button.classList.add("confirm");
-  button.textContent = "Emin misin?";
-  resignTimer = setTimeout(() => {
-    button.classList.remove("confirm");
-    button.textContent = "Teslim ol";
-  }, 3000);
+  const sure = button.classList.toggle("confirm");
+  clearTimeout(resignTimer);
+  button.textContent = sure ? "Emin misin?" : "Teslim ol";
+  if (sure) resignTimer = setTimeout(onDoubt, 3000);
+  else game.resign();
 }
 
-// Start
+function onDoubt() {
+  clearTimeout(resignTimer);
+  $("resign").classList.remove("confirm");
+  $("resign").textContent = "Teslim ol";
+}
 
 function bind() {
-  boardEl.addEventListener("pointerdown", onPointerDown);
-  boardEl.addEventListener("pointermove", onPointerMove);
-  boardEl.addEventListener("pointerup", (event) => {
-    if (marking && event.pointerId === marking.id) endMark(true);
-    else endDrag(event, true);
-  });
-  boardEl.addEventListener("pointercancel", (event) => {
-    if (marking && event.pointerId === marking.id) endMark(false);
-    else endDrag(event, false);
-  });
-  boardEl.addEventListener("contextmenu", (event) => event.preventDefault());
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") hidePromotion();
-  });
-
   $("new-game").addEventListener("click", openNewGame);
   $("new-game-top").addEventListener("click", openNewGame);
-  $("take-back").addEventListener("click", takeBack);
+  $("take-back").addEventListener("click", () => game.takeBack());
   $("resign").addEventListener("click", onResign);
+  $("retry").addEventListener("click", () => game.retry());
   $("copy-pgn").addEventListener("click", copyPgn);
   $("flip").addEventListener("click", () => {
-    game.orientation = opposite(game.orientation);
-    hidePromotion();
-    buildBoard();
+    orientation = opposite(orientation);
     render();
     save();
   });
@@ -874,8 +299,9 @@ function bind() {
   // form then closes its dialog by itself (method="dialog").
   $("new-game-form").addEventListener("submit", (event) => {
     if (event.submitter?.value !== "start") return;
-    const form = event.currentTarget;
-    newGame(form.elements.color.value, form.elements.level.value);
+    onDoubt();
+    const { color, level } = event.currentTarget.elements;
+    newGame(color.value, level.value);
   });
   $("result-dialog").querySelector("form").addEventListener("submit", (event) => {
     const value = event.submitter?.value;
@@ -885,31 +311,33 @@ function bind() {
   });
 }
 
-async function start() {
-  buildLevels();
-  load();
-  buildBoard();
-  bind();
-  render();
-  try {
-    await refresh();
-  } catch (error) {
-    if (error.message.startsWith("Motor")) throw error;
-    // A saved game the engine does not accept: start a new one.
-    game.moves = [];
-    game.resigned = false;
-    await refresh();
-  }
-  game.ready = true;
-  render();
-  if (!isOver() && !playersTurn()) await engineMove();
+// Offline use and installing as an app (sw.js). A new version is stored in the
+// background and waits until the player lets it take over, so that the files
+// of two versions never meet in one page.
+async function keepOffline() {
+  const { serviceWorker } = navigator;
+  if (!serviceWorker) return;
+  // Not while developing on this machine, where stored copies would hide every
+  // change.
+  if (["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) return;
+  const wasControlled = serviceWorker.controller !== null;
+  serviceWorker.addEventListener("controllerchange", () => {
+    if (wasControlled) location.reload();
+  });
+  const registration = await serviceWorker.register("sw.js");
+  const offer = () => {
+    $("update").hidden = !(registration.waiting && serviceWorker.controller);
+  };
+  offer();
+  registration.addEventListener("updatefound", () => {
+    registration.installing.addEventListener("statechange", offer);
+  });
+  $("update-now").addEventListener("click", () => registration.waiting?.postMessage("take over"));
 }
 
-run(start);
-
-// Offline use and installing as an app. Not while developing on this
-// machine, where stored copies would hide every change.
-const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
-if ("serviceWorker" in navigator && !local) {
-  navigator.serviceWorker.register("sw.js").catch((error) => console.warn("Service worker:", error));
-}
+buildLevels();
+bind();
+const last = saved();
+orientation = last?.orientation === "b" ? "b" : "w";
+game.resume(last);
+keepOffline().catch((error) => console.warn("Service worker:", error));
