@@ -1,7 +1,8 @@
 // Runs the engine in a Web Worker, so that the page stays responsive while it
 // thinks. Each message { id, command } is answered with { id, answer } or, if
 // the engine fails, with { id, error, reason }; see EngineFailure in engine.js
-// for the reasons.
+// for the reasons. Before that, { id, line } passes on every line that the
+// engine writes, at once, even while it goes on searching.
 
 import { loadEngine } from "./fishrod.js";
 
@@ -40,7 +41,7 @@ engine.catch(() => {});
 onmessage = async (event) => {
   const { id, command } = event.data;
   try {
-    const answer = (await engine).command(command);
+    const answer = (await engine).command(command, (line) => postMessage({ id, line }));
     postMessage({ id, answer });
   } catch (error) {
     postMessage({ id, error: String(error), reason: error.reason ?? "crash" });

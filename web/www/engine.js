@@ -25,12 +25,13 @@ export class Engine {
     this.#createWorker = createWorker;
   }
 
-  // Sends one command of web/src/lib.rs and returns the answer.
-  ask(command) {
+  // Sends one command of web/src/lib.rs and returns the answer. `onLine` gets
+  // the lines that the engine writes on the way there.
+  ask(command, onLine = null) {
     this.#worker ??= this.#start();
     return new Promise((resolve, reject) => {
       const id = this.#nextId++;
-      this.#pending.set(id, { resolve, reject });
+      this.#pending.set(id, { resolve, reject, onLine });
       this.#worker.postMessage({ id, command });
     });
   }
@@ -47,6 +48,10 @@ export class Engine {
       if (worker !== this.#worker) return;
       const request = this.#pending.get(data.id);
       if (!request) return;
+      if (data.line !== undefined) {
+        request.onLine?.(data.line);
+        return;
+      }
       this.#pending.delete(data.id);
       if (data.error === undefined) {
         request.resolve(data.answer);

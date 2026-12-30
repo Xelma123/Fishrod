@@ -59,3 +59,18 @@ test("a worker that cannot start is reported", async () => {
   workers[0].onerror({ message: "404" });
   await assert.rejects(request, (error) => error.reason === "load");
 });
+
+test("lines arrive before the answer", async () => {
+  const { engine, workers } = setUp();
+  const lines = [];
+  const request = engine.ask("analyse 1 0 0", (line) => lines.push(line));
+  const { id } = workers[0].sent[0];
+  workers[0].onmessage({ data: { id, line: "one" } });
+  workers[0].onmessage({ data: { id, line: "two" } });
+  workers[0].onmessage({ data: { id, answer: "" } });
+  assert.equal(await request, "");
+  assert.deepEqual(lines, ["one", "two"]);
+  // Nobody listens: nothing happens.
+  engine.ask("analyse 1 0 0").catch(() => {});
+  workers[0].onmessage({ data: { id: workers[0].sent[1].id, line: "three" } });
+});

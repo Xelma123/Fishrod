@@ -21,6 +21,7 @@ const FILES = [
   "./",
   "index.html",
   "style.css",
+  "analysis.js",
   "app.js",
   "board.js",
   "chess.js",

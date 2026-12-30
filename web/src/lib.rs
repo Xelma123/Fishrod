@@ -2,49 +2,62 @@
 //!
 //! Compiled to WebAssembly (`cargo build --release --target wasm32-wasip1
 //! -p fishrod-web`) and driven from JavaScript through one text command
-//! interface. JavaScript writes a command into the buffer at
-//! `fishrod_buffer()` (at most `fishrod_buffer_size()` bytes, UTF-8), calls
-//! `fishrod_command` with its length, and reads the answer, whose length
-//! `fishrod_command` returns, from the same buffer.
+//! interface. JavaScript asks for room with `fishrod_command_buffer(length)`,
+//! writes a command there (UTF-8), calls `fishrod_run`, which returns the
+//! length of the answer, and reads that at the address `fishrod_answer` gives.
 //!
-//! Commands; moves are in UCI notation and played from the starting position:
+//! Many commands end with a game, written as its moves in UCI notation. It
+//! starts from the usual position, unless `fen <fen> moves` stands before the
+//! moves. Scores are `cp <centipawns>` or `mate <moves>`.
 //!
-//! - `state <moves>`: the position after the moves. Answer, one per line:
+//! - `state <game>`: the position after the moves. Answer, one per line:
 //!   `fen <fen>`, `turn w|b`, `check 0|1`, `legal <moves>`, `status <s>` and
 //!   `san <moves>`, the moves played in standard algebraic notation. `<s>` is
 //!   `ongoing`, `checkmate`, `stalemate`, `fifty` (the fifty-move rule),
 //!   `repetition` (threefold) or `material` (neither side can mate).
-//! - `play <think ms> <variety cp> <elo, 0 for full strength> <seed> <moves>`:
+//! - `play <think ms> <variety cp> <elo, 0 for full strength> <seed> <game>`:
 //!   the engine's move in that position, as against people in the UCI
-//!   version (see `fishrod::play`). Answer: `bestmove <move> score <cp n |
-//!   mate n> depth <d> nodes <n> time <ms>`, with `0000` when there is no
-//!   legal move.
+//!   version (see `fishrod::play`). Answer: `bestmove <move> score <score>
+//!   depth <d> nodes <n> time <ms>`, with `0000` when there is no legal move.
+//!   The score is the engine's own view of its position.
+//! - `analyse <lines> <nodes> <ms> <game>`: looks for the best `lines` moves in
+//!   that position, at full strength, until so many nodes or milliseconds are
+//!   used up; 0 stands for no limit. While it searches, each line found is
+//!   written to the standard output as `line <number> depth <d> score <score>
+//!   nodes <n> time <ms> pv <moves> san <moves>`: line 1 is the best, and a line
+//!   replaces the last one of its number. Answer: the latest of every number,
+//!   one below the other; none when there is no legal move. These scores are
+//!   white's view: above zero white is better, `mate -3` is black's mate.
+//! - `pgn <text>`: the games in the text of a PGN file. Answer, for each game:
+//!   `game <result>`, then a `tag <name> <value>` for every tag, `fen <fen>` if
+//!   the game has another start than the usual one, `moves <moves>`, `san
+//!   <moves>`, and `problem <reason>` if it could not be read to its end.
 //! - `newgame`: forgets what earlier searches found. Answer: `ok`.
 //! - `bench`: the speed check of `fishrod bench`. Answer: `<n> nodes <n> nps`.
+//! - `version`. Answer: the engine's version, such as `0.2.0`.
 //!
 //! Anything else, or a malformed command, answers `error <reason>`.
 
 #![deny(unsafe_code)]
 
+use std::fmt::Write;
 use std::sync::atomic::AtomicBool;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use fishrod::bench;
 use fishrod::board::Position;
+use fishrod::game::{Game, Status};
 use fishrod::movegen::legal_moves;
-use fishrod::notation::san;
+use fishrod::notation::{parse_move, san};
+use fishrod::pgn;
 use fishrod::play::{Style, think_limits};
-use fishrod::search::{SearchState, TranspositionTable, insufficient_material, mate_in, search};
-use fishrod::types::Color;
-use fishrod::uci::parse_move;
+use fishrod::search::{Limits, Report, SearchState, TranspositionTable, mate_in, search};
+use fishrod::types::{Color, Move};
 
-/// The size of the buffer shared with JavaScript, in bytes: room for a long
-/// game's moves and every legal move of a position.
-const BUFFER_SIZE: usize = 1 << 16;
-
-/// The buffer commands and answers pass through.
-static BUFFER: Mutex<[u8; BUFFER_SIZE]> = Mutex::new([0; BUFFER_SIZE]);
+/// What commands and answers pass through: a command until it is run, and its
+/// answer from then on.
+static BUFFER: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// Kept from one move to the next for the whole game, like the UCI version's.
 static TABLE: LazyLock<TranspositionTable> =
@@ -55,181 +68,256 @@ fn search_state() -> MutexGuard<'static, SearchState> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The address of the shared buffer in the module's memory.
+fn buffer() -> MutexGuard<'static, Vec<u8>> {
+    BUFFER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Makes room for a command of `length` bytes and returns its address in the
+/// module's memory. It stays valid until the command is run.
 #[allow(unsafe_code)]
 // SAFETY: `no_mangle` only keeps the name so that JavaScript can find the
-// function; no other item of the program is named `fishrod_buffer`.
+// function; no other item of the program has this name.
 #[unsafe(no_mangle)]
-pub extern "C" fn fishrod_buffer() -> usize {
-    let buffer = BUFFER.lock().unwrap_or_else(PoisonError::into_inner);
+pub extern "C" fn fishrod_command_buffer(length: usize) -> usize {
+    let mut buffer = buffer();
+    *buffer = vec![0; length];
     buffer.as_ptr() as usize
 }
 
-/// The size of the shared buffer, in bytes.
+/// Carries out the command in the buffer, replaces it with the answer and
+/// returns the answer's length in bytes.
 #[allow(unsafe_code)]
-// SAFETY: as for `fishrod_buffer`: the name is unique.
+// SAFETY: as above: the name is unique.
 #[unsafe(no_mangle)]
-pub extern "C" fn fishrod_buffer_size() -> usize {
-    BUFFER_SIZE
+pub extern "C" fn fishrod_run() -> usize {
+    let command = String::from_utf8_lossy(&buffer()).into_owned();
+    let answer = run(&command, |line| println!("{line}"));
+    let answer = answer.unwrap_or_else(|reason| format!("error {reason}"));
+    let mut buffer = buffer();
+    *buffer = answer.into_bytes();
+    buffer.len()
 }
 
-/// Carries out the command of `length` bytes in the shared buffer, writes
-/// the answer there and returns its length.
+/// The address of the last answer. It stays valid until the next command.
 #[allow(unsafe_code)]
-// SAFETY: as for `fishrod_buffer`: the name is unique.
+// SAFETY: as above: the name is unique.
 #[unsafe(no_mangle)]
-pub extern "C" fn fishrod_command(length: usize) -> usize {
-    let mut buffer = BUFFER.lock().unwrap_or_else(PoisonError::into_inner);
-    let command = String::from_utf8_lossy(&buffer[..length.min(BUFFER_SIZE)]).into_owned();
-    let answer = run(&command).unwrap_or_else(|reason| format!("error {reason}"));
-    let bytes = answer.as_bytes();
-    let length = bytes.len().min(BUFFER_SIZE);
-    buffer[..length].copy_from_slice(&bytes[..length]);
-    length
+pub extern "C" fn fishrod_answer() -> usize {
+    buffer().as_ptr() as usize
 }
 
-/// Carries out one command.
-fn run(command: &str) -> Result<String, String> {
-    let mut words = command.split_whitespace();
-    match words.next() {
-        Some("state") => {
-            let game = Game::play(words)?;
-            Ok(game.describe())
-        }
-        Some("play") => {
-            let mut number = |name: &str| -> Result<u64, String> {
-                words
-                    .next()
-                    .and_then(|word| word.parse().ok())
-                    .ok_or_else(|| format!("'play' needs a whole number for {name}"))
-            };
+/// Carries out one command. `tell` gets what is known before the answer.
+fn run(command: &str, tell: impl FnMut(&str)) -> Result<String, String> {
+    let command = command.trim();
+    let (name, args) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
+    let mut words = args.split_whitespace();
+    let mut number = |name: &str| -> Result<u64, String> {
+        words
+            .next()
+            .and_then(|word| word.parse().ok())
+            .ok_or_else(|| format!("'{command}' needs a whole number for {name}"))
+    };
+    match name {
+        "state" => Ok(describe(&read_game(words)?)),
+        "play" => {
             let think = number("the think time")?;
             let variety = number("the variety")?;
             let elo = number("the Elo")?;
             let seed = number("the seed")?;
-            let game = Game::play(words)?;
-            Ok(game.best_move(think, variety, elo, seed))
+            let game = read_game(words)?;
+            Ok(best_move(&game, think, variety, elo, seed))
         }
-        Some("newgame") => {
+        "analyse" => {
+            let lines = number("the lines")?;
+            let nodes = number("the nodes")?;
+            let millis = number("the time")?;
+            let game = read_game(words)?;
+            Ok(analyse(&game, lines, nodes, millis, tell))
+        }
+        "pgn" => Ok(pgn::read(args).iter().map(describe_pgn).collect()),
+        "newgame" => {
             TABLE.clear();
             search_state().clear();
             Ok("ok".to_string())
         }
-        Some("bench") => {
+        "bench" => {
             let summary = bench::run(bench::DEFAULT_DEPTH, |_, _, _| {});
             let millis = summary.time.as_millis().max(1);
             let nps = u128::from(summary.nodes) * 1000 / millis;
             Ok(format!("{} nodes {nps} nps", summary.nodes))
         }
-        Some(other) => Err(format!("unknown command '{other}'")),
-        None => Err("empty command".to_string()),
+        "version" => Ok(fishrod::VERSION.to_string()),
+        "" => Err("empty command".to_string()),
+        other => Err(format!("unknown command '{other}'")),
     }
 }
 
-/// A game from the starting position.
-struct Game {
-    position: Position,
-    /// Keys of the positions since the last capture or pawn move, oldest
-    /// first: only these can repeat.
-    history: Vec<u64>,
-    /// The moves played, in standard algebraic notation.
-    san: Vec<String>,
+/// Reads a game: `[fen <fen> moves] <moves>`.
+fn read_game<'a>(words: impl Iterator<Item = &'a str>) -> Result<Game, String> {
+    let mut words = words.peekable();
+    let start = if words.next_if_eq(&"fen").is_some() {
+        let fen: Vec<&str> = words.by_ref().take_while(|&word| word != "moves").collect();
+        Position::from_fen(&fen.join(" ")).map_err(|err| format!("invalid FEN: {err}"))?
+    } else {
+        Position::startpos()
+    };
+    let mut game = Game::new(start);
+    for text in words {
+        let mv = parse_move(game.position(), text, false)
+            .ok_or_else(|| format!("illegal or unknown move '{text}'"))?;
+        game.play(mv);
+    }
+    Ok(game)
 }
 
-impl Game {
-    /// The game after `moves`, or the first move that is not legal.
-    fn play<'a>(moves: impl Iterator<Item = &'a str>) -> Result<Game, String> {
-        let mut game = Game {
-            position: Position::startpos(),
-            history: Vec::new(),
-            san: Vec::new(),
-        };
-        for text in moves {
-            let mv = parse_move(&game.position, text, false)
-                .ok_or_else(|| format!("illegal or unknown move '{text}'"))?;
-            game.san.push(san(&game.position, mv));
-            game.history.push(game.position.key());
-            game.position = game.position.make_move(mv);
-            if game.position.halfmove_clock() == 0 {
-                game.history.clear();
+/// `moves`, played from `start`, in UCI and in algebraic notation.
+fn write_moves(start: &Position, moves: &[Move]) -> [String; 2] {
+    let mut pos = *start;
+    let mut written = [String::new(), String::new()];
+    for &mv in moves {
+        for (text, mv) in written.iter_mut().zip([mv.to_uci(false), san(&pos, mv)]) {
+            if !text.is_empty() {
+                text.push(' ');
             }
+            text.push_str(&mv);
         }
-        Ok(game)
+        pos = pos.make_move(mv);
     }
+    written
+}
 
-    /// The answer to `state`.
-    fn describe(&self) -> String {
-        let pos = &self.position;
-        let moves: Vec<String> = legal_moves(pos).iter().map(|mv| mv.to_uci(false)).collect();
-        let turn = match pos.side_to_move() {
-            Color::White => "w",
-            Color::Black => "b",
+/// The answer to `state`.
+fn describe(game: &Game) -> String {
+    let pos = game.position();
+    let legal: Vec<String> = legal_moves(pos).iter().map(|mv| mv.to_uci(false)).collect();
+    let turn = match pos.side_to_move() {
+        Color::White => "w",
+        Color::Black => "b",
+    };
+    let status = match game.status() {
+        Status::Ongoing => "ongoing",
+        Status::Checkmate => "checkmate",
+        Status::Stalemate => "stalemate",
+        Status::FiftyMoves => "fifty",
+        Status::Repetition => "repetition",
+        Status::InsufficientMaterial => "material",
+    };
+    let [_, san] = write_moves(game.start(), game.moves());
+    format!(
+        "fen {}\nturn {turn}\ncheck {}\nlegal {}\nstatus {status}\nsan {san}",
+        pos.to_fen(),
+        u8::from(!pos.checkers().is_empty()),
+        legal.join(" "),
+    )
+}
+
+/// A score as text; with a `sign` of -1, as the other side sees it.
+fn score_text(score: i32, sign: i32) -> String {
+    match mate_in(score) {
+        Some(moves) => format!("mate {}", sign * moves),
+        None => format!("cp {}", sign * score),
+    }
+}
+
+/// The answer to `play`.
+fn best_move(game: &Game, think: u64, variety: u64, elo: u64, seed: u64) -> String {
+    let style = Style {
+        elo: (elo > 0).then_some(elo as u32),
+        variety: variety as u32,
+    };
+    let pos = game.position();
+    let limits = think_limits(Duration::from_millis(think.max(1)));
+    let plan = style.plan(pos, limits, false);
+    let start = Instant::now();
+    let outcome = search(
+        pos,
+        game.history(),
+        plan.limits,
+        &TABLE,
+        &mut search_state(),
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    let time = start.elapsed().as_millis();
+    let played = plan.pick(&outcome, pos.key() ^ seed);
+    let best = played.map_or_else(|| "0000".to_string(), |mv| mv.to_uci(false));
+    format!(
+        "bestmove {best} score {} depth {} nodes {} time {time}",
+        score_text(outcome.score, 1),
+        outcome.depth,
+        outcome.nodes
+    )
+}
+
+/// The answer to `analyse`; `tell` gets every line as soon as it is found.
+fn analyse(game: &Game, lines: u64, nodes: u64, millis: u64, mut tell: impl FnMut(&str)) -> String {
+    let pos = game.position();
+    let limits = Limits {
+        lines: lines.clamp(1, 218) as usize,
+        nodes: (nodes > 0).then_some(nodes),
+        hard_time: (millis > 0).then(|| Duration::from_millis(millis)),
+        ..Limits::default()
+    };
+    let mut latest: Vec<String> = Vec::new();
+    let report = |report: &Report| {
+        let number = report.line.unwrap_or(1);
+        let sign = match pos.side_to_move() {
+            Color::White => 1,
+            Color::Black => -1,
         };
-        let check = u8::from(!pos.checkers().is_empty());
-        format!(
-            "fen {}\nturn {turn}\ncheck {check}\nlegal {}\nstatus {}\nsan {}",
-            pos.to_fen(),
-            moves.join(" "),
-            self.status(),
-            self.san.join(" ")
-        )
-    }
-
-    /// Whether and how the game is over.
-    fn status(&self) -> &'static str {
-        let pos = &self.position;
-        if legal_moves(pos).is_empty() {
-            if pos.checkers().is_empty() {
-                "stalemate"
-            } else {
-                "checkmate"
-            }
-        } else if pos.halfmove_clock() >= 100 {
-            "fifty"
-        } else if self.history.iter().filter(|&&key| key == pos.key()).count() >= 2 {
-            "repetition"
-        } else if insufficient_material(pos) {
-            "material"
-        } else {
-            "ongoing"
-        }
-    }
-
-    /// The answer to `play`.
-    fn best_move(&self, think: u64, variety: u64, elo: u64, seed: u64) -> String {
-        let style = Style {
-            elo: (elo > 0).then_some(elo as u32),
-            variety: variety as u32,
-        };
-        let limits = think_limits(Duration::from_millis(think.max(1)));
-        let plan = style.plan(&self.position, limits, false);
-        let start = Instant::now();
-        let outcome = search(
-            &self.position,
-            &self.history,
-            plan.limits,
-            &TABLE,
-            &mut search_state(),
-            &AtomicBool::new(false),
-            |_| {},
+        let [pv, san] = write_moves(pos, report.pv);
+        let line = format!(
+            "line {number} depth {} score {} nodes {} time {} pv {pv} san {san}",
+            report.depth,
+            score_text(report.score, sign),
+            report.nodes,
+            report.time.as_millis()
         );
-        let time = start.elapsed().as_millis();
-        let played = plan.pick(&outcome, self.position.key() ^ seed);
-        let best = played.map_or_else(|| "0000".to_string(), |mv| mv.to_uci(false));
-        let score = match mate_in(outcome.score) {
-            Some(moves) => format!("mate {moves}"),
-            None => format!("cp {}", outcome.score),
-        };
-        format!(
-            "bestmove {best} score {score} depth {} nodes {} time {time}",
-            outcome.depth, outcome.nodes
-        )
+        tell(&line);
+        latest.resize(latest.len().max(number), String::new());
+        latest[number - 1] = line;
+    };
+    search(
+        pos,
+        game.history(),
+        limits,
+        &TABLE,
+        &mut search_state(),
+        &AtomicBool::new(false),
+        report,
+    );
+    latest.join("\n")
+}
+
+/// One game of the answer to `pgn`.
+fn describe_pgn(pgn: &pgn::PgnGame) -> String {
+    // Every entry has a line to itself, whatever the file put into it.
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut text = format!("game {}\n", pgn.result);
+    for (name, value) in &pgn.tags {
+        let _ = writeln!(text, "tag {} {}", one_line(name), one_line(value));
     }
+    let start = pgn.game.start();
+    if *start != Position::startpos() {
+        let _ = writeln!(text, "fen {}", start.to_fen());
+    }
+    let [moves, san] = write_moves(start, pgn.game.moves());
+    let _ = writeln!(text, "moves {moves}\nsan {san}");
+    if let Some(problem) = &pgn.problem {
+        let _ = writeln!(text, "problem {problem}");
+    }
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(command: &str) -> Result<String, String> {
+        super::run(command, |_| {})
+    }
 
     #[test]
     fn states_describe_the_game() {
@@ -253,28 +341,130 @@ mod tests {
             "illegal or unknown move 'e2e5'"
         );
         assert!(run("dance").is_err());
+        assert!(run("").is_err());
+        assert_eq!(run("version").unwrap(), env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn games_can_start_anywhere() {
+        let fen = "6k1/5ppp/8/8/8/8/5PPP/R5K1 b - - 0 30";
+        let start = run(&format!("state fen {fen}")).unwrap();
+        assert!(start.starts_with(&format!("fen {fen}\nturn b\n")));
+        let later = run(&format!("state fen {fen} moves g8f8 a1a8")).unwrap();
+        assert!(
+            later.ends_with("\ncheck 1\nlegal f8e7\nstatus ongoing\nsan Kf8 Ra8+"),
+            "{later}"
+        );
+        let error = run("state fen 8/8 w - - 0 1 moves e2e4").unwrap_err();
+        assert!(error.starts_with("invalid FEN: "), "{error}");
+        // The engine plays from there, too.
+        let answer = run("play 100 0 0 1 fen 6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1").unwrap();
+        assert!(
+            answer.starts_with("bestmove a1a8 score mate 1 "),
+            "{answer}"
+        );
     }
 
     #[test]
     fn the_engine_plays_a_legal_move() {
         let answer = run("play 200 0 0 1 e2e4").unwrap();
         let mv = answer.split(' ').nth(1).unwrap();
-        let after_e4 = Game::play(["e2e4"].into_iter()).unwrap().position;
-        assert!(parse_move(&after_e4, mv, false).is_some(), "{answer}");
+        let after_e4 = read_game(["e2e4"].into_iter()).unwrap();
+        assert!(
+            parse_move(after_e4.position(), mv, false).is_some(),
+            "{answer}"
+        );
         assert!(answer.contains(" depth "));
         // A mate in one is played even with variety and at low strength.
         let moves = "f2f3 e7e5 g2g4";
         let mate = run(&format!("play 200 10 800 7 {moves}")).unwrap();
         assert!(mate.starts_with("bestmove d8h4 "), "{mate}");
+        assert_eq!(
+            run("play 200 0 x 1").unwrap_err(),
+            "'play 200 0 x 1' needs a whole number for the Elo"
+        );
+    }
+
+    #[test]
+    fn an_analysis_tells_its_lines_as_it_finds_them() {
+        let mut told = Vec::new();
+        let answer = super::run("analyse 3 20000 0 e2e4 e7e5", |line| {
+            told.push(line.to_string());
+        });
+        let answer = answer.unwrap();
+        let last: Vec<&str> = answer.lines().collect();
+        assert_eq!(last.len(), 3, "{answer}");
+        for (index, line) in last.iter().enumerate() {
+            assert!(line.starts_with(&format!("line {} depth ", index + 1)));
+            assert!(told.iter().any(|earlier| earlier == line));
+            // As many moves in one notation as in the other.
+            let moves = line.split(" pv ").nth(1).unwrap();
+            let (uci, san) = moves.split_once(" san ").unwrap();
+            assert_eq!(uci.split(' ').count(), san.split(' ').count(), "{line}");
+        }
+        assert!(told.len() > 9 && told[0].starts_with("line 1 depth 1 "));
+    }
+
+    #[test]
+    fn analysis_scores_are_whites_view() {
+        // Black mates in one: after 1. f3 e5 2. g4, and as white to move with
+        // the colors swapped, white does.
+        let black = run("analyse 1 5000 0 f2f3 e7e5 g2g4").unwrap();
+        assert!(black.contains(" score mate -1 "), "{black}");
+        assert!(black.ends_with(" pv d8h4 san Qh4#"), "{black}");
+        let white = run("analyse 1 5000 0 fen 6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1").unwrap();
+        assert!(white.contains(" score mate 1 "), "{white}");
+        // A queen up is good for white, whoever is to move.
+        for side in ["w", "b"] {
+            let fen = format!("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR {side} KQkq - 0 1");
+            let answer = run(&format!("analyse 1 3000 0 fen {fen}")).unwrap();
+            let score = answer.split(" score cp ").nth(1).unwrap();
+            let score: i32 = score.split(' ').next().unwrap().parse().unwrap();
+            assert!(score > 300, "{answer}");
+        }
+        // Nothing to say about a finished game.
+        assert_eq!(run("analyse 2 1000 0 f2f3 e7e5 g2g4 d8h4").unwrap(), "");
+    }
+
+    #[test]
+    fn an_analysis_keeps_to_its_limits() {
+        let start = Instant::now();
+        run("analyse 1 0 100").unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(run("analyse 1 1000").is_err());
+    }
+
+    #[test]
+    fn pgn_files_are_read() {
+        let text = "[White \"Ayşe\"]\n[Black \"Fishrod (Zor)\"]\n\n1. e4 e5 2. Ke2 0-1\n\n\
+                    [FEN \"6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1\"]\n\n1. Ra8# 1-0 1. e5";
+        let expected = "game 0-1\ntag White Ayşe\ntag Black Fishrod (Zor)\n\
+                        moves e2e4 e7e5 e1e2\nsan e4 e5 Ke2\n\
+                        game 1-0\ntag FEN 6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1\n\
+                        fen 6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1\nmoves a1a8\nsan Ra8#\n\
+                        game *\nmoves \nsan \nproblem illegal or unknown move '1. e5'\n";
+        assert_eq!(run(&format!("pgn {text}")).unwrap(), expected);
+        assert_eq!(run("pgn").unwrap(), "");
     }
 
     #[test]
     fn commands_pass_through_the_buffer() {
-        let command = b"state e2e4";
-        BUFFER.lock().unwrap()[..command.len()].copy_from_slice(command);
-        let length = fishrod_command(command.len());
-        let buffer = BUFFER.lock().unwrap();
-        let answer = std::str::from_utf8(&buffer[..length]).unwrap();
-        assert!(answer.starts_with("fen rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b"));
+        // One test for all of this: the buffer is shared.
+        let ask = |command: &[u8]| {
+            fishrod_command_buffer(command.len());
+            buffer().copy_from_slice(command);
+            let length = fishrod_run();
+            assert_eq!(fishrod_answer(), buffer().as_ptr() as usize);
+            let answer = buffer().clone();
+            assert_eq!(answer.len(), length);
+            String::from_utf8(answer).unwrap()
+        };
+        let after_e4 = "fen rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b";
+        assert!(ask(b"state e2e4").starts_with(after_e4));
+        assert_eq!(ask(b""), "error empty command");
+        assert!(ask(b"\xff").starts_with("error unknown command"));
+        // Longer than any fixed buffer: a file with many games.
+        let file = format!("pgn {}", "1. e4 e5 2. Nf3 {a comment} *\n".repeat(5_000));
+        assert_eq!(ask(file.as_bytes()).matches("game *").count(), 5_000);
     }
 }

@@ -10,7 +10,14 @@ export async function loadEngine(bytes) {
   const view = () => new DataView(memory.buffer);
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
-  let errorText = "";
+  // What the engine writes comes in pieces; a line is passed on once it is
+  // complete. Standard output (1) is for whoever gave the command, errors (2)
+  // go to the console.
+  let onLine = null;
+  const streams = new Map([
+    [1, { rest: "", pass: (line) => onLine?.(line) }],
+    [2, { rest: "", pass: (line) => console.error(`Fishrod: ${line}`) }],
+  ]);
 
   const wasi = {
     // No environment variables.
@@ -29,18 +36,18 @@ export async function loadEngine(bytes) {
       view().setBigUint64(timeAddress, BigInt(Math.round(millis * 1e6)), true);
       return 0;
     },
-    // Only error messages are ever written; they go to the console.
     fd_write(fd, vectors, count, writtenAddress) {
+      const stream = streams.get(fd);
       let written = 0;
       for (let i = 0; i < count; i++) {
         const address = view().getUint32(vectors + 8 * i, true);
         const length = view().getUint32(vectors + 8 * i + 4, true);
-        errorText += decoder.decode(new Uint8Array(memory.buffer, address, length));
+        stream.rest += decoder.decode(new Uint8Array(memory.buffer, address, length));
         written += length;
       }
-      const lines = errorText.split("\n");
-      errorText = lines.pop();
-      for (const line of lines) console.error(`Fishrod: ${line}`);
+      const lines = stream.rest.split("\n");
+      stream.rest = lines.pop();
+      lines.forEach(stream.pass);
       view().setUint32(writtenAddress, written, true);
       return 0;
     },
@@ -53,17 +60,18 @@ export async function loadEngine(bytes) {
     wasi_snapshot_preview1: wasi,
   });
   memory = instance.exports.memory;
-  const { fishrod_buffer, fishrod_buffer_size, fishrod_command } = instance.exports;
-  const size = fishrod_buffer_size() >>> 0;
+  const { fishrod_command_buffer, fishrod_run, fishrod_answer } = instance.exports;
 
   return {
-    // Sends one command and returns the engine's answer.
-    command(text) {
+    // Sends one command and returns the engine's answer. `listener` gets the
+    // lines that the engine writes on the way there.
+    command(text, listener = null) {
       const bytes = encoder.encode(text);
-      if (bytes.length > size) throw new Error("Fishrod: command too long");
-      new Uint8Array(memory.buffer, fishrod_buffer() >>> 0, bytes.length).set(bytes);
-      const length = fishrod_command(bytes.length) >>> 0;
-      return decoder.decode(new Uint8Array(memory.buffer, fishrod_buffer() >>> 0, length));
+      const room = fishrod_command_buffer(bytes.length) >>> 0;
+      new Uint8Array(memory.buffer, room, bytes.length).set(bytes);
+      onLine = listener;
+      const length = fishrod_run() >>> 0;
+      return decoder.decode(new Uint8Array(memory.buffer, fishrod_answer() >>> 0, length));
     },
   };
 }
