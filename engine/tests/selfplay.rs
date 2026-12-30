@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 
 use fishrod::bench;
 use fishrod::board::Position;
+use fishrod::game::{Game, Status};
 use fishrod::movegen::legal_moves;
 use fishrod::search::{Limits, SearchState, TranspositionTable, search};
 
@@ -15,17 +16,9 @@ const NODES_PER_MOVE: u64 = 3_000;
 /// Games still going after this many half-moves are cut off.
 const MAX_PLIES: usize = 400;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ending {
-    Checkmate,
-    Stalemate,
-    FiftyMoves,
-    Repetition,
-    MoveCap,
-}
-
-/// Plays one game from `start` and tells how it ended.
-fn play(start: Position) -> Ending {
+/// Plays one game from `start` and tells how it ended, `Status::Ongoing` if it
+/// was cut off.
+fn play(start: Position) -> Status {
     let limits = Limits {
         nodes: Some(NODES_PER_MOVE),
         ..Limits::default()
@@ -34,40 +27,26 @@ fn play(start: Position) -> Ending {
     // One table for the whole game, as in a real game.
     let tt = TranspositionTable::new(16).unwrap();
     let mut state = SearchState::new();
-    let mut pos = start;
-    // Positions since the last capture or pawn move, as the search expects.
-    let mut history: Vec<u64> = Vec::new();
-
-    for _ in 0..MAX_PLIES {
-        let moves = legal_moves(&pos);
-        if moves.is_empty() {
-            return if pos.checkers().is_empty() {
-                Ending::Stalemate
-            } else {
-                Ending::Checkmate
-            };
-        }
-        if pos.halfmove_clock() >= 100 {
-            return Ending::FiftyMoves;
-        }
-        // The third occurrence of a position: it was seen twice before.
-        if history.iter().filter(|&&key| key == pos.key()).count() >= 2 {
-            return Ending::Repetition;
-        }
-
-        let outcome = search(&pos, &history, limits, &tt, &mut state, &never_stop, |_| {});
+    let mut game = Game::new(start);
+    while game.status() == Status::Ongoing && game.moves().len() < MAX_PLIES {
+        let pos = game.position();
+        let outcome = search(
+            pos,
+            game.history(),
+            limits,
+            &tt,
+            &mut state,
+            &never_stop,
+            |_| {},
+        );
         let mv = outcome.best_move.expect("a move exists");
-        assert!(moves.contains(&mv), "illegal {mv:?} in {pos:?}");
-
-        history.push(pos.key());
-        pos = pos.make_move(mv);
-        if pos.halfmove_clock() == 0 {
-            history.clear();
-        }
+        assert!(legal_moves(pos).contains(&mv), "illegal {mv:?} in {pos:?}");
+        game.play(mv);
+        let pos = game.position();
         assert!(pos.is_consistent(), "{pos:?}");
         assert_eq!(pos.key(), pos.compute_key(), "{pos:?}");
     }
-    Ending::MoveCap
+    game.status()
 }
 
 #[test]
@@ -79,13 +58,14 @@ fn self_play_games_end_by_the_rules() {
     }
     let count = |ending| endings.iter().filter(|&&e| e == ending).count();
     println!(
-        "{} games: {} checkmate, {} stalemate, {} fifty-move, {} repetition, {} cut off",
+        "{} games: {} checkmate, {} stalemate, {} fifty-move, {} repetition, {} material, {} cut off",
         endings.len(),
-        count(Ending::Checkmate),
-        count(Ending::Stalemate),
-        count(Ending::FiftyMoves),
-        count(Ending::Repetition),
-        count(Ending::MoveCap)
+        count(Status::Checkmate),
+        count(Status::Stalemate),
+        count(Status::FiftyMoves),
+        count(Status::Repetition),
+        count(Status::InsufficientMaterial),
+        count(Status::Ongoing)
     );
     assert_eq!(endings.len(), bench::positions().len());
 }
@@ -109,15 +89,20 @@ fn bare_kings_are_mated_in_time() {
         };
         let tt = TranspositionTable::new(16).unwrap();
         let mut state = SearchState::new();
-        let mut pos = Position::from_fen(fen).unwrap();
-        let mut history = Vec::new();
-        while !legal_moves(&pos).is_empty() {
-            // No capture or pawn move happens on the way.
-            assert!(pos.halfmove_clock() < 100, "no mate from {fen}: {pos:?}");
-            let outcome = search(&pos, &history, limits, &tt, &mut state, &never_stop, |_| {});
-            history.push(pos.key());
-            pos = pos.make_move(outcome.best_move.expect("a move exists"));
+        let mut game = Game::new(Position::from_fen(fen).unwrap());
+        while game.status() == Status::Ongoing {
+            let pos = game.position();
+            let outcome = search(
+                pos,
+                game.history(),
+                limits,
+                &tt,
+                &mut state,
+                &never_stop,
+                |_| {},
+            );
+            game.play(outcome.best_move.expect("a move exists"));
         }
-        assert!(!pos.checkers().is_empty(), "stalemate from {fen}: {pos:?}");
+        assert_eq!(game.status(), Status::Checkmate, "{fen}: {game:?}");
     }
 }

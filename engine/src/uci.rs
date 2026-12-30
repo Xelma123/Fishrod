@@ -17,14 +17,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::board::Position;
 use crate::endgame;
-use crate::movegen::legal_moves;
+use crate::game::Game;
 use crate::nnue::{evaluate, load_network};
+use crate::notation::parse_move;
 use crate::play::{Style, with_think_time};
 use crate::search::strength::Strength;
 use crate::search::{
     Limits, MoveChoice, Report, SearchState, TranspositionTable, mate_in, search_together,
 };
-use crate::types::{Color, Move, MoveKind};
+use crate::types::Color;
 
 /// Default and largest `Hash`: the transposition table's size, in MiB.
 const HASH_DEFAULT: u64 = 16;
@@ -61,12 +62,8 @@ enum Flow {
 /// The engine's state between commands. `W` is where the output goes:
 /// standard output, or a buffer in tests.
 struct Uci<W> {
-    /// The position the next search starts from.
-    position: Position,
-    /// Keys of the earlier positions of the game since the last irreversible
-    /// move, oldest first. Only these can repeat, so the search checks them
-    /// for repetitions.
-    history: Vec<u64>,
+    /// The game that the next search goes on with.
+    game: Game,
     /// Whether castling moves are written as "king takes rook" (`UCI_Chess960`).
     chess960: bool,
     /// `Move Overhead`, in milliseconds.
@@ -156,8 +153,7 @@ fn write_line<W: Write>(out: &Mutex<W>, line: impl Display) -> io::Result<()> {
 impl<W: Write + Send + 'static> Uci<W> {
     fn new(out: W) -> Uci<W> {
         Uci {
-            position: Position::startpos(),
-            history: Vec::new(),
+            game: Game::default(),
             chess960: false,
             move_overhead: MOVE_OVERHEAD_DEFAULT,
             think_time: THINK_TIME_DEFAULT,
@@ -197,8 +193,7 @@ impl<W: Write + Send + 'static> Uci<W> {
             "isready" => self.say("readyok")?,
             "ucinewgame" => {
                 self.stop_search();
-                self.position = Position::startpos();
-                self.history.clear();
+                self.game = Game::default();
                 self.tt.clear();
                 self.states().iter_mut().for_each(SearchState::clear);
             }
@@ -218,16 +213,15 @@ impl<W: Write + Send + 'static> Uci<W> {
             "stop" => self.stop_search(),
             // Not part of UCI: shows the current position, for debugging by hand.
             "d" => {
-                let score =
-                    endgame::score(&self.position).unwrap_or_else(|| evaluate(&self.position));
-                let white_view = match self.position.side_to_move() {
+                let pos = self.game.position();
+                let score = endgame::score(pos).unwrap_or_else(|| evaluate(pos));
+                let white_view = match pos.side_to_move() {
                     Color::White => score,
                     Color::Black => -score,
                 };
                 self.say(format_args!(
-                    "{}\nKey: {:016x}\nEval: {white_view:+} cp (white's point of view)",
-                    self.position,
-                    self.position.key()
+                    "{pos}\nKey: {:016x}\nEval: {white_view:+} cp (white's point of view)",
+                    pos.key()
                 ))?;
             }
             "quit" => return Ok(Flow::Quit),
@@ -279,35 +273,32 @@ impl<W: Write + Send + 'static> Uci<W> {
         for complaint in complaints {
             self.say(format_args!("info string {complaint}"))?;
         }
+        let position = *self.game.position();
         let mut chosen = Vec::new();
         for text in &command.searchmoves {
-            match parse_move(&self.position, text, self.chess960) {
+            match parse_move(&position, text, self.chess960) {
                 Some(mv) => chosen.push(mv),
                 None => self.say(format_args!("info string illegal or unknown move '{text}'"))?,
             }
         }
-        let clock_limits = command.limits(
-            self.position.side_to_move(),
-            self.move_overhead,
-            self.think_time,
-        );
+        let clock_limits =
+            command.limits(position.side_to_move(), self.move_overhead, self.think_time);
         let style = Style {
             elo: self.limit_strength.then_some(self.elo),
             variety: self.variety,
         };
-        let plan = style.plan(&self.position, clock_limits, command.infinite);
+        let plan = style.plan(&position, clock_limits, command.infinite);
         let shown = self.lines;
         let limits = Limits {
             lines: plan.limits.lines.max(shown),
-            only: MoveChoice::of(&self.position, &chosen),
+            only: MoveChoice::of(&position, &chosen),
             ..plan.limits
         };
 
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let out = Arc::clone(&self.out);
-        let position = self.position;
-        let history = self.history.clone();
+        let history = self.game.history().to_vec();
         let chess960 = self.chess960;
         let game_log = self.game_log.clone();
         let tt = Arc::clone(&self.tt);
@@ -412,7 +403,7 @@ impl<W: Write + Send + 'static> Uci<W> {
     /// keeps the position reached before it and is reported.
     fn set_position(&mut self, args: &str) -> Result<(), String> {
         let mut tokens = args.split_whitespace();
-        let mut pos = match tokens.next() {
+        let start = match tokens.next() {
             Some("startpos") => match tokens.next() {
                 None | Some("moves") => Position::startpos(),
                 Some(other) => return Err(format!("expected 'moves', found '{other}'")),
@@ -424,24 +415,13 @@ impl<W: Write + Send + 'static> Uci<W> {
             }
             _ => return Err("expected 'position startpos' or 'position fen <fen>'".to_string()),
         };
-
-        let mut history = Vec::new();
-        let mut result = Ok(());
+        self.game = Game::new(start);
         for text in tokens {
-            let Some(mv) = parse_move(&pos, text, self.chess960) else {
-                result = Err(format!("illegal or unknown move '{text}'"));
-                break;
-            };
-            history.push(pos.key());
-            pos = pos.make_move(mv);
-            // After a capture or a pawn move no earlier position can come back.
-            if pos.halfmove_clock() == 0 {
-                history.clear();
-            }
+            let mv = parse_move(self.game.position(), text, self.chess960)
+                .ok_or_else(|| format!("illegal or unknown move '{text}'"))?;
+            self.game.play(mv);
         }
-        self.position = pos;
-        self.history = history;
-        result
+        Ok(())
     }
 
     /// `setoption name <name> [value <value>]`. Option names may contain spaces.
@@ -595,26 +575,6 @@ impl GoCommand {
         }
         limits
     }
-}
-
-/// Finds the legal move written as `text` in UCI notation.
-///
-/// Castling is accepted in both notations, as the king's own move (`e1g1`) or
-/// as the king taking its rook (`e1h1`); the one `chess960` selects is tried
-/// first.
-pub fn parse_move(pos: &Position, text: &str, chess960: bool) -> Option<Move> {
-    let text = text.to_ascii_lowercase();
-    let moves = legal_moves(pos);
-    let written_as = |mv: &&Move, chess960: bool| mv.to_uci(chess960) == text;
-    moves
-        .iter()
-        .find(|mv| written_as(mv, chess960))
-        .or_else(|| {
-            moves
-                .iter()
-                .find(|mv| mv.kind() == MoveKind::Castle && written_as(mv, !chess960))
-        })
-        .copied()
 }
 
 /// Reads the number that follows a `go` parameter. Anything below zero counts
@@ -802,25 +762,28 @@ mod tests {
         let (uci, out) = session("position startpos moves e2e4 e7e5 g1f3");
         assert_eq!(out, "");
         assert_eq!(
-            uci.position.to_fen(),
+            uci.game.position().to_fen(),
             "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
         );
         // e7e5 was a pawn move, so only the position before g1f3 can repeat.
-        assert_eq!(uci.history.len(), 1);
+        assert_eq!(uci.game.history().len(), 1);
 
         let (uci, _) = session("position fen 4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1 moves e1c1");
-        assert_eq!(uci.position.to_fen(), "4k3/8/8/8/8/8/8/2KR3R b - - 1 1");
+        assert_eq!(
+            uci.game.position().to_fen(),
+            "4k3/8/8/8/8/8/8/2KR3R b - - 1 1"
+        );
         let (uci, _) = session("position fen 4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1");
-        assert!(uci.history.is_empty());
+        assert!(uci.game.history().is_empty());
     }
 
     #[test]
     fn repeated_positions_stay_in_the_history() {
         let (uci, _) = session("position startpos moves g1f3 g8f6 f3g1 f6g8");
         let start = Position::startpos().key();
-        assert_eq!(uci.position.key(), start);
-        assert_eq!(uci.history.len(), 4);
-        assert_eq!(uci.history[0], start);
+        assert_eq!(uci.game.position().key(), start);
+        assert_eq!(uci.game.history().len(), 4);
+        assert_eq!(uci.game.history()[0], start);
     }
 
     #[test]
@@ -831,7 +794,10 @@ mod tests {
                 let mut uci = Uci::new(Vec::new());
                 uci.chess960 = chess960;
                 uci.set_position(&format!("fen {fen} moves {mv}")).unwrap();
-                assert_eq!(uci.position.to_fen(), "r3k2r/8/8/8/8/8/8/R4RK1 b kq - 1 1");
+                assert_eq!(
+                    uci.game.position().to_fen(),
+                    "r3k2r/8/8/8/8/8/8/R4RK1 b kq - 1 1"
+                );
             }
         }
         // Chess960: king f1, rook h1. "f1g1" is a plain king step here, while
@@ -840,18 +806,27 @@ mod tests {
             "setoption name UCI_Chess960 value true\n\
              position fen 4k3/8/8/8/8/8/8/5K1R w H - 0 1 moves f1g1",
         );
-        assert_eq!(uci.position.to_fen(), "4k3/8/8/8/8/8/8/6KR b - - 1 1");
+        assert_eq!(
+            uci.game.position().to_fen(),
+            "4k3/8/8/8/8/8/8/6KR b - - 1 1"
+        );
         let (uci, _) = session(
             "setoption name UCI_Chess960 value true\n\
              position fen 4k3/8/8/8/8/8/8/5K1R w H - 0 1 moves f1h1",
         );
-        assert_eq!(uci.position.to_fen(), "4k3/8/8/8/8/8/8/5RK1 b - - 1 1");
+        assert_eq!(
+            uci.game.position().to_fen(),
+            "4k3/8/8/8/8/8/8/5RK1 b - - 1 1"
+        );
     }
 
     #[test]
     fn promotions_are_read() {
         let (uci, _) = session("position fen 4k3/P7/8/8/8/8/8/4K3 w - - 0 1 moves a7a8n");
-        assert_eq!(uci.position.to_fen(), "N3k3/8/8/8/8/8/8/4K3 b - - 0 1");
+        assert_eq!(
+            uci.game.position().to_fen(),
+            "N3k3/8/8/8/8/8/8/4K3 b - - 0 1"
+        );
     }
 
     #[test]
@@ -859,14 +834,14 @@ mod tests {
         // The illegal move and everything after it are dropped.
         let (uci, out) = session("position startpos moves e2e4 e2e5 d7d5");
         assert_eq!(
-            uci.position.to_fen(),
+            uci.game.position().to_fen(),
             "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
         );
         assert_eq!(out, "info string illegal or unknown move 'e2e5'\n");
 
         // An invalid FEN leaves the position alone.
         let (uci, out) = session("position startpos moves e2e4\nposition fen nonsense");
-        assert_eq!(uci.position.side_to_move(), Color::Black);
+        assert_eq!(uci.game.position().side_to_move(), Color::Black);
         assert!(out.starts_with("info string invalid FEN"));
 
         let (_, out) = session("position\nfoo bar");
@@ -1217,7 +1192,7 @@ mod tests {
     #[test]
     fn new_game_and_quit() {
         let (uci, _) = session("position startpos moves e2e4\nucinewgame");
-        assert_eq!(uci.position, Position::startpos());
+        assert_eq!(uci.game.position(), &Position::startpos());
         let (_, out) = session("quit\nisready");
         assert_eq!(out, "");
     }

@@ -114,7 +114,7 @@ fn least_valuable(pos: &Position, candidates: Bitboard) -> Option<(Square, Piece
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::uci::parse_move;
+    use crate::notation::parse_move;
 
     fn see_of(fen: &str, mv: &str) -> i32 {
         let pos = Position::from_fen(fen).unwrap();

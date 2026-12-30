@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::board::Position;
+use crate::notation::parse_move;
 use crate::search::{Limits, Outcome, SearchState, TranspositionTable, search};
-use crate::uci::parse_move;
 
 /// The depth `fishrod bench` uses when none is given: a second or two in a
 /// release build, and deep enough for every part of the search to take part.

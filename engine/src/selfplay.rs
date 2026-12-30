@@ -10,12 +10,10 @@ use std::sync::atomic::AtomicBool;
 use crate::board::Position;
 use crate::datagen::record::{GameRecord, GameResult};
 use crate::endgame;
-use crate::movegen::legal_moves;
+use crate::game::{Game, Status};
 use crate::openings::random_line;
 use crate::rng::Rng;
-use crate::search::{
-    Limits, SearchState, TranspositionTable, insufficient_material, mate_in, search,
-};
+use crate::search::{Limits, SearchState, TranspositionTable, mate_in, search};
 use crate::types::Color;
 
 /// Random half-moves at the start of a game: this many or one more, so that
@@ -101,18 +99,20 @@ pub fn play(
     };
     players.iter_mut().for_each(Player::clear);
 
-    let mut pos = start;
-    let mut history: Vec<u64> = Vec::new();
+    let mut game = Game::new(start);
     let mut moves = Vec::new();
     let mut total_nodes = 0;
     let (mut winning_plies, mut level_plies) = (0, 0);
     let mut leader = Color::White;
     let result = loop {
-        if let Some(result) = game_over(&pos, &history) {
-            break result;
+        let pos = game.position();
+        match game.status() {
+            Status::Ongoing => {}
+            Status::Checkmate => break GameResult::win_for(!pos.side_to_move()),
+            _ => break GameResult::Draw,
         }
         // Against a bare king nothing is left to be found out.
-        if let Some(winner) = endgame::winner(&pos) {
+        if let Some(winner) = endgame::winner(pos) {
             break GameResult::win_for(winner);
         }
         if moves.len() >= MAX_PLIES {
@@ -120,7 +120,7 @@ pub fn play(
         }
         let turn = moves.len() % players.len();
         let Player { tt, state } = &mut players[turn];
-        let outcome = search(&pos, &history, limits, tt, state, &never_stop, |_| {});
+        let outcome = search(pos, game.history(), limits, tt, state, &never_stop, |_| {});
         let mv = outcome.best_move?;
         total_nodes += outcome.nodes;
         if moves.is_empty() && outcome.score.abs() > MAX_OPENING_SCORE {
@@ -161,38 +161,20 @@ pub fn play(
             break GameResult::Draw;
         }
 
-        history.push(pos.key());
-        pos = pos.make_move(mv);
-        if pos.halfmove_clock() == 0 {
-            history.clear();
-        }
+        game.play(mv);
     };
-    let game = GameRecord {
+    let record = GameRecord {
         start,
         result,
         moves,
     };
-    Some((game, total_nodes))
-}
-
-/// The result if the game is over in `pos` by the rules. `history` holds the
-/// keys of the positions since the last capture or pawn move.
-fn game_over(pos: &Position, history: &[u64]) -> Option<GameResult> {
-    if legal_moves(pos).is_empty() {
-        return Some(if pos.checkers().is_empty() {
-            GameResult::Draw
-        } else {
-            GameResult::win_for(!pos.side_to_move())
-        });
-    }
-    let repeated = history.iter().filter(|&&key| key == pos.key()).count() >= 2;
-    (repeated || pos.halfmove_clock() >= 100 || insufficient_material(pos))
-        .then_some(GameResult::Draw)
+    Some((record, total_nodes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::movegen::legal_moves;
 
     /// The first games for a seed, searched with 100 nodes per move.
     fn games(seed: u64, count: usize) -> Vec<GameRecord> {
@@ -227,31 +209,5 @@ mod tests {
         let two = play(start, &mut [Player::new(), Player::new()], 100, true);
         let first_move = |game: Option<(GameRecord, u64)>| game.map(|(game, _)| game.moves[0]);
         assert_eq!(first_move(one), first_move(two));
-    }
-
-    #[test]
-    fn the_rules_end_games() {
-        let result = |fen: &str| game_over(&Position::from_fen(fen).unwrap(), &[]);
-        let mated = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3";
-        assert_eq!(result(mated), Some(GameResult::BlackWins));
-        assert_eq!(
-            result("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"),
-            Some(GameResult::Draw)
-        );
-        assert_eq!(
-            result("8/8/4k3/8/8/2KB4/8/8 w - - 0 1"),
-            Some(GameResult::Draw)
-        );
-        assert_eq!(
-            result("7k/8/8/8/8/8/8/KQ6 b - - 100 80"),
-            Some(GameResult::Draw)
-        );
-        assert_eq!(result(Position::STARTPOS_FEN), None);
-
-        // The third time the same position comes up.
-        let pos = Position::startpos();
-        assert_eq!(game_over(&pos, &[pos.key()]), None);
-        let twice = [pos.key(), 1, pos.key(), 2];
-        assert_eq!(game_over(&pos, &twice), Some(GameResult::Draw));
     }
 }

@@ -370,7 +370,7 @@ mod tests {
     use crate::sample::{score, sigmoid};
 
     use fishrod::movegen::legal_moves;
-    use fishrod::uci::parse_move;
+    use fishrod::notation::parse_move;
     use std::collections::HashMap;
 
     /// Games of random moves with random scores, some of them mate scores.

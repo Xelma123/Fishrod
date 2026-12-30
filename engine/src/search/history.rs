@@ -252,8 +252,8 @@ impl Corrections {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notation::parse_move;
     use crate::types::MoveKind;
-    use crate::uci::parse_move;
 
     fn quiet(from: Square, to: Square) -> Move {
         Move::new(from, to, MoveKind::Normal)
