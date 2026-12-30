@@ -292,6 +292,7 @@ impl<W: Write + Send + 'static> Uci<W> {
         let limits = Limits {
             lines: plan.limits.lines.max(shown),
             only: MoveChoice::of(&position, &chosen),
+            careful: command.infinite,
             ..plan.limits
         };
 
@@ -1007,6 +1008,24 @@ mod tests {
             "{out}"
         );
         assert_eq!(out.matches("bestmove").count(), 1);
+    }
+
+    #[test]
+    fn an_analysis_is_careful() {
+        // White wins only because black has to move. A search for a game's move
+        // may miss that; one without an end must not.
+        let mut uci = Uci::new(Vec::new());
+        uci.handle("position fen 8/8/p1p5/1p5p/1P5p/8/PPP2K1p/4R1rk w - - 0 1")
+            .unwrap();
+        uci.handle("go infinite").unwrap();
+        let start = Instant::now();
+        while !output(&uci).contains(" score mate 10 ") && start.elapsed().as_secs() < 20 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        uci.handle("stop").unwrap();
+        let out = output(&uci);
+        assert!(out.contains(" score mate 10 "), "{out}");
+        assert!(out.ends_with("bestmove e1f1\n"), "{out}");
     }
 
     #[test]

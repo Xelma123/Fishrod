@@ -12,8 +12,7 @@ use super::reductions::reduction as reduction_for;
 use super::see::{loses_no_material, see};
 use super::tt::{Bound, Entry};
 use super::{
-    DRAW, INFINITY, Limits, MATE, MATE_BOUND, MAX_PLY, SearchState, TranspositionTable,
-    insufficient_material, mate_in,
+    DRAW, INFINITY, Limits, MATE, MATE_BOUND, MAX_PLY, SearchState, TranspositionTable, mate_in,
 };
 use crate::board::Position;
 use crate::endgame;
@@ -41,6 +40,9 @@ const IIR_MIN_DEPTH: i32 = 4;
 const SEE_PRUNING_MAX_DEPTH: i32 = 7;
 /// Singular extensions apply from this depth.
 const SINGULAR_MIN_DEPTH: i32 = 6;
+/// A careful search (`Limits::careful`) does without null move pruning when the
+/// side to move has at most this many pieces besides its king and pawns.
+const ZUGZWANG_PIECES: u32 = 2;
 /// No line gets more double extensions than this.
 const MAX_DOUBLE_EXTENSIONS: i32 = 6;
 /// Rough piece values for futility, pawn to king.
@@ -169,6 +171,8 @@ pub(super) struct Searcher<'a> {
     frames: [Frame; MAX_PLY],
     /// Whether root moves get a full window (`Limits::exact_root_scores`).
     exact_root: bool,
+    /// Whether to look out for zugzwang (`Limits::careful`).
+    careful: bool,
     /// Root moves and their scores in the current iteration, when `exact_root` is set.
     pub(super) root_scores: Vec<(Move, i32)>,
     /// How many nodes the search has spent on each root move.
@@ -203,6 +207,7 @@ impl<'a> Searcher<'a> {
             set_aside: Vec::new(),
             frames: [Frame::EMPTY; MAX_PLY],
             exact_root: limits.exact_root_scores,
+            careful: limits.careful,
             root_scores: Vec::new(),
             root_effort: Vec::new(),
         }
@@ -343,8 +348,7 @@ impl<'a> Searcher<'a> {
         // the position as such.
         let partial = excluded.is_some() || (ply == 0 && !self.set_aside.is_empty());
         // At the root a move must be found even in a drawn position.
-        if ply > 0 && excluded.is_none() && (self.is_repetition(pos) || insufficient_material(pos))
-        {
+        if ply > 0 && excluded.is_none() && (self.is_repetition(pos) || endgame::is_drawn(pos)) {
             return DRAW;
         }
         if ply >= MAX_PLY - 1 {
@@ -433,7 +437,8 @@ impl<'a> Searcher<'a> {
         // clearly above beta. Not in check (the king could be taken), not right
         // after another pass, and not with only pawns left besides the king,
         // where having to move can be a burden (zugzwang) and passing would
-        // flatter the position.
+        // flatter the position. With few pieces that happens too, but seldom
+        // enough that a game is better served by the speed; an analysis is not.
         if let Some(eval) = pruning_eval
             && eval >= beta
             && depth >= NULL_MOVE_MIN_DEPTH
@@ -444,6 +449,7 @@ impl<'a> Searcher<'a> {
             && ply > 0
             && self.frames[ply - 1].arrival.is_some()
             && has_pieces(pos)
+            && !(self.careful && is_zugzwang_prone(pos))
         {
             if !has_legal_move_given(pos, checkers) {
                 return DRAW; // stalemate
@@ -1050,10 +1056,17 @@ impl<'a> Searcher<'a> {
 /// The score of positions that the rules of the game or of endgame theory
 /// decide, so that the network need not be asked.
 fn score_by_rule(pos: &Position) -> Option<i32> {
-    if insufficient_material(pos) {
+    if endgame::is_drawn(pos) {
         return Some(DRAW);
     }
     endgame::score(pos)
+}
+
+/// Whether the side to move has so few pieces besides its king and pawns that
+/// it may well be in zugzwang: any move makes its position worse.
+fn is_zugzwang_prone(pos: &Position) -> bool {
+    let pieces = pos.occupied_by(pos.side_to_move()) & !pos.pieces(PieceType::Pawn);
+    pieces.popcount() <= 1 + ZUGZWANG_PIECES
 }
 
 /// Whether the side to move has a knight, bishop, rook or queen.

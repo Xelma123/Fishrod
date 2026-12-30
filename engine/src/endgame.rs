@@ -1,4 +1,4 @@
-//! Endgames won against a bare king.
+//! Endgames against a bare king, won and drawn.
 //!
 //! With enough material left, the side with the pieces always mates a lone
 //! king, but only by a plan: drive the king to the edge of the board, or
@@ -26,6 +26,52 @@ const CORNER: i32 = 40;
 const CLOSER: i32 = 8;
 
 const DARK_SQUARES: Bitboard = Bitboard(0xAA55_AA55_AA55_AA55);
+
+/// Whether `pos` is drawn although one side may be far ahead: a bare king
+/// against pieces that cannot force mate, however many moves they get.
+///
+/// These are two knights; bishops that all stand on squares of one color; and
+/// pawns on a rook file, with such bishops or without, once the bare king is
+/// next to the corner where they would promote and no bishop controls it. The
+/// king steps into that corner and cannot be driven out.
+pub fn is_drawn(pos: &Position) -> bool {
+    let Some(lone) = Color::ALL
+        .into_iter()
+        .find(|&color| !pos.occupied_by(color).more_than_one())
+    else {
+        return false;
+    };
+    let strong = !lone;
+    let of = |piece_type| pos.pieces_of(strong, piece_type);
+    if !(of(PieceType::Queen) | of(PieceType::Rook)).is_empty() {
+        return false;
+    }
+    let (pawns, bishops, knights) = (
+        of(PieceType::Pawn),
+        of(PieceType::Bishop),
+        of(PieceType::Knight),
+    );
+    if !knights.is_empty() {
+        return pawns.is_empty() && bishops.is_empty() && knights.popcount() <= 2;
+    }
+    let one_color = (bishops & DARK_SQUARES).is_empty() || (bishops & !DARK_SQUARES).is_empty();
+    if pawns.is_empty() {
+        return one_color;
+    }
+    let promotion_rank = (!strong).back_rank();
+    [0, 7].into_iter().any(|file| {
+        let corner = Square::from_coords(file, promotion_rank);
+        let controls_corner = match DARK_SQUARES.contains(corner) {
+            true => bishops & DARK_SQUARES,
+            false => bishops & !DARK_SQUARES,
+        };
+        let king = pos.king_square(lone);
+        let away = file
+            .abs_diff(king.file())
+            .max(promotion_rank.abs_diff(king.rank()));
+        (pawns & !Bitboard::file(file)).is_empty() && controls_corner.is_empty() && away <= 1
+    })
+}
 
 /// The side that wins `pos` against a bare king, if its material is enough
 /// to force mate: a queen, a rook, bishops on both colors, or a bishop and a
@@ -155,5 +201,42 @@ mod tests {
         assert!(right > wrong);
         // Giving a piece away never pays.
         assert!(score("4k3/8/4K3/8/8/8/8/R6R w - - 0 1") > score("4k3/8/4K3/8/8/8/8/R7 w - - 0 1"));
+    }
+
+    #[test]
+    fn some_material_cannot_win() {
+        for (fen, drawn) in [
+            ("7k/8/5K2/8/8/3N4/3N4/8 w - - 0 1", true),
+            ("7k/8/5K2/8/8/3N4/3N4/3N4 w - - 0 1", false),
+            ("7k/8/5K2/8/8/3N4/3N4/3B4 w - - 0 1", false),
+            // Bishops on dark squares only, then on both colors.
+            ("7k/8/5K2/8/8/8/3B4/2B1B3 b - - 0 1", true),
+            ("7k/8/5K2/8/8/8/3B4/2B2B2 b - - 0 1", false),
+            ("7k/8/5K2/8/8/8/3B4/8 b - - 0 1", true),
+            ("7k/8/5K2/8/8/8/8/8 b - - 0 1", true),
+            // A rook pawn and the bishop that does not control h8.
+            ("7k/8/5K2/7P/8/3B4/8/8 w - - 0 1", true),
+            ("6k1/8/5K2/7P/7P/3B4/8/8 w - - 0 1", true),
+            ("8/6k1/8/6KP/8/3B4/8/8 w - - 0 1", true),
+            // Without a bishop it is the same.
+            ("7k/8/5K2/7P/8/8/8/8 w - - 0 1", true),
+            // The right bishop, or the king too far away.
+            ("7k/8/5K2/7P/8/2B5/8/8 w - - 0 1", false),
+            ("5k2/8/5K2/7P/8/3B4/8/8 w - - 0 1", false),
+            // Another pawn, a knight, a pawn on another file.
+            ("7k/8/5K2/7P/6P1/3B4/8/8 w - - 0 1", false),
+            ("7k/8/5K2/7P/8/3N4/8/8 w - - 0 1", false),
+            ("6k1/8/6K1/6P1/8/3B4/8/8 w - - 0 1", false),
+            // For black, and on the other side of the board.
+            ("8/8/3b4/8/p7/2k5/8/1K6 b - - 0 1", false),
+            ("8/8/2b5/8/p7/2k5/8/1K6 b - - 0 1", true),
+            // Neither king is bare.
+            ("7k/p7/5K2/7P/8/3B4/8/8 w - - 0 1", false),
+            (Position::STARTPOS_FEN, false),
+        ] {
+            let pos = position(fen);
+            assert_eq!(is_drawn(&pos), drawn, "{fen}");
+            assert!(!drawn || winner(&pos).is_none(), "{fen}");
+        }
     }
 }

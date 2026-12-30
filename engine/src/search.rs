@@ -140,6 +140,10 @@ pub struct Limits {
     pub lines: usize,
     /// The only root moves to look at (`searchmoves`); all of them if unset.
     pub only: Option<MoveChoice>,
+    /// Take no chances with endgames in which having to move is a burden
+    /// (zugzwang). That is slower and does not pay in games, but an analysis
+    /// has to be right.
+    pub careful: bool,
 }
 
 /// The result of one completed iteration, for progress output.
@@ -793,6 +797,30 @@ mod tests {
         );
         assert_eq!(depths, [1, 2, 3, 4]);
         assert_eq!(outcome.depth, 4);
+    }
+
+    #[test]
+    fn a_careful_search_knows_zugzwang() {
+        // Any move ruins the side that has to make it: white mates in ten, but
+        // not if black could pass.
+        let fen = "8/8/p1p5/1p5p/1P5p/8/PPP2K1p/4R1rk w - - 0 1";
+        let limits = Limits {
+            nodes: Some(500_000),
+            careful: true,
+            ..Limits::default()
+        };
+        let outcome = search_quietly(&Position::from_fen(fen).unwrap(), &[], limits);
+        assert_eq!(best_move(&outcome), "e1f1");
+        assert!(mate_in(outcome.score).is_some_and(|moves| moves > 0));
+    }
+
+    #[test]
+    fn an_advantage_that_cannot_win_is_no_advantage() {
+        // The bishop does not control the corner where the pawn promotes.
+        assert_eq!(run("7k/8/5K2/7P/8/3B4/8/8 w - - 0 1", 8).score, DRAW);
+        // Black's king gets there in time, white's cannot stop it.
+        assert_eq!(run("8/8/5k2/8/7P/8/8/K2B4 b - - 0 1", 14).score, DRAW);
+        assert_eq!(run("7k/8/5K2/8/8/3N4/3N4/8 w - - 0 1", 8).score, DRAW);
     }
 
     #[test]

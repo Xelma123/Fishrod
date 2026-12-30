@@ -258,6 +258,7 @@ fn analyse(game: &Game, lines: u64, nodes: u64, millis: u64, mut tell: impl FnMu
         lines: lines.clamp(1, 218) as usize,
         nodes: (nodes > 0).then_some(nodes),
         hard_time: (millis > 0).then(|| Duration::from_millis(millis)),
+        careful: true,
         ..Limits::default()
     };
     let mut latest: Vec<String> = Vec::new();
@@ -422,6 +423,12 @@ mod tests {
             let score: i32 = score.split(' ').next().unwrap().parse().unwrap();
             assert!(score > 300, "{answer}");
         }
+        // An advantage that cannot win is none, and zugzwang is recognized.
+        let fortress = run("analyse 1 5000 0 fen 7k/8/5K2/7P/8/3B4/8/8 w - - 0 1").unwrap();
+        assert!(fortress.contains(" score cp 0 "), "{fortress}");
+        let zugzwang = "8/8/p1p5/1p5p/1P5p/8/PPP2K1p/4R1rk w - - 0 1";
+        let mate = run(&format!("analyse 1 500000 0 fen {zugzwang}")).unwrap();
+        assert!(mate.contains(" score mate 10 "), "{mate}");
         // Nothing to say about a finished game.
         assert_eq!(run("analyse 2 1000 0 f2f3 e7e5 g2g4 d8h4").unwrap(), "");
     }
