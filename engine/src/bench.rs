@@ -10,9 +10,11 @@ use crate::board::Position;
 use crate::search::{Limits, Outcome, SearchState, TranspositionTable, search};
 use crate::uci::parse_move;
 
-/// The depth `fishrod bench` uses when none is given: a few seconds in a
-/// release build. Raising it changes the bench count, as expected.
-pub const DEFAULT_DEPTH: u32 = 5;
+/// The depth `fishrod bench` uses when none is given: a second or two in a
+/// release build, and deep enough for every part of the search to take part.
+/// (Singular extensions, for one, only begin at depth 6.) Changing it changes
+/// the bench count, as expected.
+pub const DEFAULT_DEPTH: u32 = 10;
 /// The size of the transposition table, in MiB: the engine's default.
 const HASH_MB: usize = 16;
 

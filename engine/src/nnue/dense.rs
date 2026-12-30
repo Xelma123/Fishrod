@@ -335,7 +335,9 @@ mod avx2 {
             let shifted = _mm256_srai_epi32::<{ FIRST_SHIFT as i32 }>(first);
             let twice = pack(shifted, shifted);
             let clamped = _mm256_min_epi16(_mm256_max_epi16(twice, _mm256_setzero_si256()), one);
-            let squared = square(_mm256_min_epi16(_mm256_abs_epi16(twice), one));
+            // Kept from -ONE first: the lowest 16-bit number has no opposite.
+            let bounded = _mm256_max_epi16(twice, _mm256_set1_epi16(-(ONE as i16)));
+            let squared = square(_mm256_min_epi16(_mm256_abs_epi16(bounded), one));
             let handed_on = _mm256_blend_epi32::<0b1111_0000>(clamped, squared);
 
             // The second dense layer: four vectors of sums.
@@ -479,6 +481,42 @@ mod tests {
                 let fastest = unsafe { dense.score_vnni(&us, &them) };
                 assert_eq!(fastest, fast);
             }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn vector_instructions_agree_far_below_zero() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // Every weight as low as it gets and every neuron at full activation:
+        // the sums do not even fit 16 bits once they are scaled down.
+        let mut dense = Dense::ZERO;
+        for product in 0..HIDDEN {
+            for neuron in 0..FIRST {
+                dense.set_first_weight(product, neuron, -MAX_FIRST_WEIGHT as i8);
+            }
+        }
+        for input in 0..FIRST_OUT {
+            for neuron in 0..SECOND {
+                dense.set_second_weight(input, neuron, 40);
+            }
+        }
+        dense.set_output_weights([300; SECOND]);
+        let mut full = Layer::ZERO;
+        full.0.fill(QA as i16);
+        let expected = dense.score(&full, &full);
+        assert!(expected > 0);
+        // SAFETY: the processor has AVX2, as was checked above.
+        #[allow(unsafe_code)]
+        let fast = unsafe { dense.score_avx2(&full, &full) };
+        assert_eq!(fast, expected);
+        if std::arch::is_x86_feature_detected!("avxvnni") {
+            // SAFETY: the processor has AVX-VNNI as well.
+            #[allow(unsafe_code)]
+            let fastest = unsafe { dense.score_vnni(&full, &full) };
+            assert_eq!(fastest, expected);
         }
     }
 }

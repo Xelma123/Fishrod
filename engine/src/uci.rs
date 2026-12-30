@@ -10,7 +10,6 @@ use std::fmt::Display;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -22,7 +21,9 @@ use crate::movegen::legal_moves;
 use crate::nnue::{evaluate, load_network};
 use crate::play::{Style, with_think_time};
 use crate::search::strength::Strength;
-use crate::search::{Limits, Report, SearchState, TranspositionTable, mate_in, search_together};
+use crate::search::{
+    Limits, MoveChoice, Report, SearchState, TranspositionTable, mate_in, search_together,
+};
 use crate::types::{Color, Move, MoveKind};
 
 /// Default and largest `Hash`: the transposition table's size, in MiB.
@@ -111,9 +112,19 @@ struct SearchThread {
 /// with a limit still finishes and prints its move, which makes piping
 /// commands into the engine by hand work; one without a limit is stopped.
 pub fn run() -> io::Result<()> {
-    let mut uci = Uci::new(io::stdout());
-    for line in io::stdin().lock().lines() {
-        match line.and_then(|line| uci.handle(&line)) {
+    serve(io::stdin().lock(), io::stdout())
+}
+
+/// `run`, for any input and output.
+fn serve<W: Write + Send + 'static>(mut input: impl BufRead, out: W) -> io::Result<()> {
+    let mut uci = Uci::new(out);
+    let mut line = Vec::new();
+    // Read as bytes: a GUI may send a file name in another encoding than
+    // UTF-8. Then that one command fails, not the engine.
+    while input.read_until(b'\n', &mut line)? > 0 {
+        let flow = uci.handle(&String::from_utf8_lossy(&line));
+        line.clear();
+        match flow {
             Ok(Flow::Continue) => {}
             Ok(Flow::Quit) => {
                 uci.stop_search();
@@ -264,10 +275,17 @@ impl<W: Write + Send + 'static> Uci<W> {
     /// search prints an `info` line per completed iteration, then `bestmove`.
     fn go(&mut self, args: &str) -> io::Result<()> {
         self.stop_search();
-        let command = match GoCommand::parse(args) {
-            Ok(command) => command,
-            Err(err) => return self.say(format_args!("info string {err}")),
-        };
+        let (command, complaints) = GoCommand::parse(args);
+        for complaint in complaints {
+            self.say(format_args!("info string {complaint}"))?;
+        }
+        let mut chosen = Vec::new();
+        for text in &command.searchmoves {
+            match parse_move(&self.position, text, self.chess960) {
+                Some(mv) => chosen.push(mv),
+                None => self.say(format_args!("info string illegal or unknown move '{text}'"))?,
+            }
+        }
         let clock_limits = command.limits(
             self.position.side_to_move(),
             self.move_overhead,
@@ -278,8 +296,10 @@ impl<W: Write + Send + 'static> Uci<W> {
             variety: self.variety,
         };
         let plan = style.plan(&self.position, clock_limits, command.infinite);
+        let shown = self.lines;
         let limits = Limits {
-            lines: self.lines,
+            lines: plan.limits.lines.max(shown),
+            only: MoveChoice::of(&self.position, &chosen),
             ..plan.limits
         };
 
@@ -304,7 +324,16 @@ impl<W: Write + Send + 'static> Uci<W> {
             let mut states = states.lock().unwrap_or_else(PoisonError::into_inner);
             let threads = if alone { 1 } else { states.len() };
             let report = |report: &Report| {
-                let _ = write_line(&out, info_line(report, tt.hashfull(), chess960));
+                // Lines that are only there to choose a move from (`Variety`)
+                // are nobody's business.
+                if report.line.is_some_and(|line| line > shown) {
+                    return;
+                }
+                let report = Report {
+                    line: report.line.filter(|_| shown > 1),
+                    ..*report
+                };
+                let _ = write_line(&out, info_line(&report, tt.hashfull(), chess960));
             };
             let outcome = search_together(
                 &position,
@@ -481,28 +510,52 @@ struct GoCommand {
     increment: [Option<u64>; 2],
     movestogo: Option<u64>,
     infinite: bool,
+    /// The only moves to look at, as written; all of them if there are none.
+    searchmoves: Vec<String>,
 }
 
 impl GoCommand {
     /// Reads the parameters; unknown ones (such as `ponder`) are skipped.
-    fn parse(args: &str) -> Result<GoCommand, String> {
+    /// Returns them with complaints about numbers that cannot be read. Those
+    /// count as zero, so that the engine still answers with a move, and soon.
+    fn parse(args: &str) -> (GoCommand, Vec<String>) {
         let mut go = GoCommand::default();
-        let mut tokens = args.split_whitespace();
+        let mut complaints = Vec::new();
+        let mut tokens = args.split_whitespace().peekable();
+        // Whether the moves of `searchmoves` are being listed.
+        let mut listing = false;
         while let Some(token) = tokens.next() {
+            let mut number = || {
+                let number = tokens.peek().and_then(|text| parse_number(text));
+                match number {
+                    Some(_) => drop(tokens.next()),
+                    None => complaints.push(format!("'{token}' needs a whole number")),
+                }
+                number
+            };
             match token {
-                "depth" => go.depth = Some(parse_number(tokens.next(), token)?),
-                "nodes" => go.nodes = Some(parse_number(tokens.next(), token)?),
-                "movetime" => go.movetime = Some(parse_number(tokens.next(), token)?),
-                "wtime" => go.time[0] = Some(parse_number(tokens.next(), token)?),
-                "btime" => go.time[1] = Some(parse_number(tokens.next(), token)?),
-                "winc" => go.increment[0] = Some(parse_number(tokens.next(), token)?),
-                "binc" => go.increment[1] = Some(parse_number(tokens.next(), token)?),
-                "movestogo" => go.movestogo = Some(parse_number(tokens.next(), token)?),
+                "depth" => {
+                    let depth = number().unwrap_or(0);
+                    go.depth = Some(depth.try_into().unwrap_or(u32::MAX));
+                }
+                "nodes" => go.nodes = Some(number().unwrap_or(0)),
+                "movetime" => go.movetime = Some(number().unwrap_or(0)),
+                "wtime" => go.time[0] = Some(number().unwrap_or(0)),
+                "btime" => go.time[1] = Some(number().unwrap_or(0)),
+                "winc" => go.increment[0] = Some(number().unwrap_or(0)),
+                "binc" => go.increment[1] = Some(number().unwrap_or(0)),
+                "movestogo" => go.movestogo = number(),
                 "infinite" => go.infinite = true,
+                "searchmoves" => {}
+                _ if listing => {
+                    go.searchmoves.push(token.to_string());
+                    continue;
+                }
                 _ => {}
             }
+            listing = token == "searchmoves";
         }
-        Ok(go)
+        (go, complaints)
     }
 
     /// The search limits for side `us`, keeping `overhead` milliseconds in
@@ -529,10 +582,10 @@ impl GoCommand {
             let available = left.saturating_sub(overhead).max(1);
             let increment = self.increment[us.index()].unwrap_or(0);
             let moves_to_go = self.movestogo.unwrap_or(DEFAULT_MOVES_TO_GO).max(1);
-            let target = available / moves_to_go + increment * 3 / 4;
+            let target = (available / moves_to_go).saturating_add(increment.saturating_mul(3) / 4);
             // A hard stop at three times the target, but never past half of
             // the clock; no new iteration after half the target.
-            let hard = (target * 3).min(available / 2).max(1);
+            let hard = target.saturating_mul(3).min(available / 2).max(1);
             let soft = (target / 2).min(hard);
             limits.soft_time = Some(millis(soft));
             limits.hard_time = Some(millis(hard));
@@ -564,11 +617,11 @@ pub fn parse_move(pos: &Position, text: &str, chess960: bool) -> Option<Move> {
         .copied()
 }
 
-/// Parses the number that follows a `go` parameter.
-fn parse_number<T: FromStr>(token: Option<&str>, name: &str) -> Result<T, String> {
-    token
-        .and_then(|text| text.parse().ok())
-        .ok_or_else(|| format!("'{name}' needs a whole number"))
+/// Reads the number that follows a `go` parameter. Anything below zero counts
+/// as zero: some GUIs send a clock that has run out as a negative one.
+fn parse_number(text: &str) -> Option<u64> {
+    let number: i128 = text.parse().ok()?;
+    Some(number.clamp(0, u64::MAX.into()) as u64)
 }
 
 /// A score as UCI writes it: `cp <centipawns>` or `mate <moves>`.
@@ -816,13 +869,81 @@ mod tests {
         assert_eq!(uci.position.side_to_move(), Color::Black);
         assert!(out.starts_with("info string invalid FEN"));
 
-        let (_, out) = session("position\nfoo bar\ngo depth x");
+        let (_, out) = session("position\nfoo bar");
         assert_eq!(
             out,
             "info string expected 'position startpos' or 'position fen <fen>'\n\
-             info string unknown command 'foo'\n\
-             info string 'depth' needs a whole number\n"
+             info string unknown command 'foo'\n"
         );
+    }
+
+    #[test]
+    fn go_always_ends_with_a_move() {
+        let start = Instant::now();
+        for (args, complaint) in [
+            // A clock below zero is one that has run out.
+            ("wtime -50 btime 1000", None),
+            ("movetime -1", None),
+            // The next parameter is not taken for the missing number.
+            ("wtime btime 1000", Some("'wtime' needs a whole number")),
+            ("depth x", Some("'depth' needs a whole number")),
+            ("nodes", Some("'nodes' needs a whole number")),
+            (
+                "wtime 100 movestogo ?",
+                Some("'movestogo' needs a whole number"),
+            ),
+            // More than any search could use up.
+            ("depth 99999999999999999999 movetime 20", None),
+            ("wtime 20 winc 18446744073709551615", None),
+        ] {
+            let (_, out) = session(&format!("go {args}"));
+            assert!(out.contains("bestmove "), "{args}: {out}");
+            let said = out
+                .lines()
+                .find_map(|line| line.strip_prefix("info string "));
+            assert_eq!(said, complaint, "{args}");
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn search_can_be_limited_to_some_moves() {
+        let (_, out) = session("go searchmoves a2a3 h2h4 depth 4");
+        let mv = out.lines().last().unwrap().strip_prefix("bestmove ");
+        assert!(matches!(mv, Some("a2a3" | "h2h4")), "{out}");
+        // No more lines than there are moves to look at.
+        let (_, out) = session("setoption name MultiPV value 5\ngo depth 3 searchmoves a2a3 h2h4");
+        assert_eq!(out.matches("info depth 3 ").count(), 2, "{out}");
+        // Illegal ones are reported; with none left, all moves count.
+        let (_, out) = session("go searchmoves e2e5 depth 4");
+        assert!(out.starts_with("info string illegal or unknown move 'e2e5'\n"));
+        assert!(!out.contains("bestmove e2e5"));
+        assert!(out.lines().last().unwrap().starts_with("bestmove "));
+    }
+
+    #[test]
+    fn other_encodings_do_not_stop_the_engine() {
+        /// An output that can be read afterwards.
+        #[derive(Clone, Default)]
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = Shared::default();
+        // A path as Windows-1254 writes it.
+        let input = b"setoption name EvalFile value C:/\xDEah/a.nnue\r\nisready\r\nquit\r\n";
+        serve(&input[..], out.clone()).unwrap();
+        let out = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.starts_with("info string cannot use the network"),
+            "{out}"
+        );
+        assert!(out.ends_with("readyok\n"), "{out}");
     }
 
     #[test]
@@ -988,7 +1109,7 @@ mod tests {
 
     #[test]
     fn time_management() {
-        let go = |args: &str| GoCommand::parse(args).unwrap();
+        let go = |args: &str| GoCommand::parse(args).0;
         let ms = |millis: u64| Some(Duration::from_millis(millis));
 
         // White: (60000 - 10) / 20 + 1000 * 3/4 = 2999 + 750 = 3749 ms target.
@@ -1037,8 +1158,11 @@ mod tests {
         let (uci, out) = session("setoption name Variety value 10");
         assert_eq!((uci.variety, out.as_str()), (10, ""));
 
-        // Every move it picks is legal; a mate is always within reach.
+        // Every move it picks is legal, and the lines it picks from are not
+        // shown; a mate is always within reach.
         let (_, out) = session("setoption name Variety value 10\nposition startpos\ngo depth 5");
+        assert_eq!(out.matches("info depth 5 ").count(), 1, "{out}");
+        assert!(!out.contains("multipv"), "{out}");
         let mv = out
             .lines()
             .last()
@@ -1058,11 +1182,8 @@ mod tests {
     #[test]
     fn think_time_shortens_the_clock() {
         let ms = |millis: u64| Some(Duration::from_millis(millis));
-        let limits = |args: &str, think: u64| {
-            GoCommand::parse(args)
-                .unwrap()
-                .limits(Color::White, 10, think)
-        };
+        let limits =
+            |args: &str, think: u64| GoCommand::parse(args).0.limits(Color::White, 10, think);
         let times = |limits: Limits| (limits.soft_time, limits.hard_time, limits.max_time);
 
         // 10+5: the clock alone allows 16874 ms, or 101247 ms at most.

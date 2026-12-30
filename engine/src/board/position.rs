@@ -254,9 +254,11 @@ impl Position {
         piece
     }
 
-    /// Whether the side to move could capture en passant on `sq`: the square is
+    /// Whether the side to move can capture en passant on `sq`: the square is
     /// empty, the enemy pawn that just skipped it stands right behind it, and
-    /// one of our pawns attacks it.
+    /// one of our pawns attacks it and is free to take. A capture that would
+    /// leave the king in check does not count, so that two positions with the
+    /// same moves are the same position, as the rule on repetitions wants it.
     pub(super) fn can_capture_en_passant(&self, sq: Square) -> bool {
         let us = self.side_to_move;
         let target = Bitboard::from_square(sq);
@@ -266,7 +268,19 @@ impl Position {
         };
         self.piece_on(sq).is_none()
             && !(pushed_pawn & self.pieces_of(!us, PieceType::Pawn)).is_empty()
-            && !(attackers & self.pieces_of(us, PieceType::Pawn)).is_empty()
+            && (attackers & self.pieces_of(us, PieceType::Pawn))
+                .into_iter()
+                .any(|from| self.en_passant_is_safe(from, sq))
+    }
+
+    /// Whether the en passant capture from `from` to `to` leaves our king safe,
+    /// judged on the board as it would be after the capture.
+    pub(crate) fn en_passant_is_safe(&self, from: Square, to: Square) -> bool {
+        let us = self.side_to_move;
+        let captured = Square::from_coords(to.file(), from.rank());
+        let occupied = self.occupied().without(from).without(captured).with(to);
+        let enemies = self.occupied_by(!us).without(captured);
+        (self.attackers_to(self.king_square(us), occupied) & enemies).is_empty()
     }
 }
 

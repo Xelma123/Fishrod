@@ -23,11 +23,15 @@ pub enum FenError {
     InvalidPiece(char),
     /// A side does not have exactly one king.
     KingCount(Color),
+    /// A side has more pieces than a game allows: more than 16, more than 8
+    /// pawns, or more promoted pieces than pawns are gone. The engine relies on
+    /// this limit: no position within it has more moves than a move list holds.
+    TooManyPieces(Color),
     /// A pawn stands on the first or the last rank.
     PawnOnBackRank(Square),
     /// The side to move is not `w` or `b`.
     InvalidSide(String),
-    /// The castling field is malformed or names a missing king or rook.
+    /// The castling field holds something else than castling rights.
     InvalidCastling(String),
     /// The en passant field is not `-` or a square on the right rank.
     InvalidEnPassant(String),
@@ -46,6 +50,9 @@ impl fmt::Display for FenError {
             FenError::RankLength(rank) => write!(f, "rank {rank} does not have 8 squares"),
             FenError::InvalidPiece(c) => write!(f, "invalid piece character '{c}'"),
             FenError::KingCount(color) => write!(f, "{color:?} does not have exactly one king"),
+            FenError::TooManyPieces(color) => {
+                write!(f, "{color:?} has more pieces than a game allows")
+            }
             FenError::PawnOnBackRank(sq) => write!(f, "pawn on back rank square {sq}"),
             FenError::InvalidSide(s) => write!(f, "invalid side to move '{s}'"),
             FenError::InvalidCastling(s) => write!(f, "invalid castling rights '{s}'"),
@@ -62,7 +69,9 @@ impl Position {
     /// Reads a position from FEN. The two move counters may be left out, as in
     /// EPD files; they then default to 0 and 1.
     ///
-    /// An en passant square is kept only if the capture is actually available.
+    /// An en passant square is kept only if the capture is actually available,
+    /// and a castling right only if king and rook stand where they need to:
+    /// many programs write more rights than a position has.
     pub fn from_fen(fen: &str) -> Result<Position, FenError> {
         let fields: Vec<&str> = fen.split_whitespace().collect();
         if !(4..=6).contains(&fields.len()) {
@@ -180,6 +189,20 @@ fn parse_placement(pos: &mut Position, placement: &str) -> Result<(), FenError> 
         if pos.pieces_of(color, PieceType::King).popcount() != 1 {
             return Err(FenError::KingCount(color));
         }
+        let count = |kind| pos.pieces_of(color, kind).popcount();
+        let pawns = count(PieceType::Pawn);
+        let promoted: u32 = [
+            (PieceType::Queen, 1),
+            (PieceType::Rook, 2),
+            (PieceType::Bishop, 2),
+            (PieceType::Knight, 2),
+        ]
+        .into_iter()
+        .map(|(kind, at_the_start)| count(kind).saturating_sub(at_the_start))
+        .sum();
+        if pawns + promoted > 8 {
+            return Err(FenError::TooManyPieces(color));
+        }
     }
     let misplaced_pawns = pos.pieces(PieceType::Pawn) & (Bitboard::RANK_1 | Bitboard::RANK_8);
     if !misplaced_pawns.is_empty() {
@@ -200,8 +223,6 @@ fn parse_castling(pos: &mut Position, text: &str) -> Result<(), FenError> {
     if text == "-" {
         return Ok(());
     }
-    let invalid = || FenError::InvalidCastling(text.to_string());
-
     for c in text.chars() {
         let color = if c.is_ascii_uppercase() {
             Color::White
@@ -210,9 +231,6 @@ fn parse_castling(pos: &mut Position, text: &str) -> Result<(), FenError> {
         };
         let back_rank = color.back_rank();
         let king = pos.king_square(color);
-        if king.rank() != back_rank {
-            return Err(invalid());
-        }
         let rooks = pos.pieces_of(color, PieceType::Rook) & Bitboard::rank(back_rank);
 
         let (side, rook) = match c.to_ascii_lowercase() {
@@ -233,10 +251,14 @@ fn parse_castling(pos: &mut Position, text: &str) -> Result<(), FenError> {
                 };
                 (side, rooks.contains(sq).then_some(sq))
             }
-            _ => return Err(invalid()),
+            _ => return Err(FenError::InvalidCastling(text.to_string())),
         };
-        let rook = rook.ok_or_else(invalid)?;
-        pos.castling_rooks[castling_index(color, side)] = Some(rook);
+        // Without its rook, or with the king elsewhere, there is no such right.
+        if let Some(rook) = rook
+            && king.rank() == back_rank
+        {
+            pos.castling_rooks[castling_index(color, side)] = Some(rook);
+        }
     }
     Ok(())
 }
@@ -348,6 +370,56 @@ mod tests {
     }
 
     #[test]
+    fn en_passant_needs_a_legal_capture() {
+        // The pawn on b5 may not take on c6: with both pawns gone, the rook on
+        // h5 would give check along the rank.
+        let fen = "8/8/8/KPp4r/8/8/8/7k w - c6 0 2";
+        assert_eq!(Position::from_fen(fen).unwrap().en_passant(), None);
+        // With the king out of the way it may.
+        let fen = "K7/8/8/1Pp4r/8/8/8/7k w - c6 0 2";
+        assert_eq!(
+            Position::from_fen(fen).unwrap().en_passant(),
+            Some(Square::C6)
+        );
+    }
+
+    #[test]
+    fn castling_rights_that_cannot_be_are_dropped() {
+        for (fen, kept) in [
+            // No rook on a1.
+            ("4k3/8/8/8/8/8/8/4K2R w KQ - 0 1", "K"),
+            ("4k3/8/8/8/8/8/8/4K3 w KQkq - 0 1", "-"),
+            ("4k3/8/8/8/8/8/8/4K2R w A - 0 1", "-"),
+            // The king has left its back rank.
+            ("4k3/8/8/8/8/8/4K3/7R w K - 0 1", "-"),
+        ] {
+            let pos = Position::from_fen(fen).unwrap();
+            assert_eq!(pos.to_fen().split(' ').nth(2), Some(kept), "{fen}");
+            assert!(pos.is_consistent());
+        }
+    }
+
+    #[test]
+    fn no_side_has_more_pieces_than_a_game_allows() {
+        // Nine queens: every pawn promoted.
+        let queens = "7k/QQQQQQQQ/7Q/8/8/8/8/K7 b - - 0 1".to_string();
+        assert!(Position::from_fen(&queens).is_ok(), "{queens}");
+        for fen in [
+            // A queen more than that, or a pawn besides.
+            queens.replacen("7Q", "6QQ", 1),
+            queens.replacen("7Q", "P6Q", 1),
+            "4k3/pppppppp/p7/8/8/8/8/4K3 w - - 0 1".to_string(),
+            "4k3/8/8/8/8/P7/PPPPPPPP/4KN2 w - - 0 1".to_string(),
+            "nnnk4/pppppppp/8/8/8/8/8/4K3 w - - 0 1".to_string(),
+        ] {
+            assert!(
+                matches!(Position::from_fen(&fen), Err(FenError::TooManyPieces(_))),
+                "{fen}"
+            );
+        }
+    }
+
+    #[test]
     fn move_counters_are_optional() {
         let pos = Position::from_fen("4k3/8/8/8/8/8/8/4K3 w - -").unwrap();
         assert_eq!(pos.to_fen(), "4k3/8/8/8/8/8/8/4K3 w - - 0 1");
@@ -423,16 +495,6 @@ mod tests {
 
     #[test]
     fn bad_castling_en_passant_and_counters_are_rejected() {
-        // No rook to castle with.
-        assert_eq!(
-            error("4k3/8/8/8/8/8/8/4K3 w K - 0 1"),
-            FenError::InvalidCastling("K".to_string())
-        );
-        // The king has left its back rank.
-        assert_eq!(
-            error("4k3/8/8/8/8/8/4K3/7R w K - 0 1"),
-            FenError::InvalidCastling("K".to_string())
-        );
         assert_eq!(
             error("4k3/8/8/8/8/8/8/4K2R w X - 0 1"),
             FenError::InvalidCastling("X".to_string())

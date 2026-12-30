@@ -30,6 +30,7 @@ impl Rng {
 
     /// A number with only about one bit in eight set: three numbers ANDed
     /// together. Magic number candidates with few bits set succeed far more often.
+    #[cfg(test)]
     pub(crate) const fn next_sparse_u64(&mut self) -> u64 {
         self.next_u64() & self.next_u64() & self.next_u64()
     }

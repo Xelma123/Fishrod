@@ -9,7 +9,6 @@ pub mod bench;
 pub mod board;
 pub mod datagen;
 pub mod endgame;
-pub mod eval;
 pub mod movegen;
 pub mod nnue;
 pub mod notation;

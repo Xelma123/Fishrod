@@ -335,7 +335,7 @@ fn pawn_moves<const TACTICAL: bool>(
 
         if let Some(target) = pos.en_passant()
             && pawn_attacks(us, from).contains(target)
-            && en_passant_is_legal(pos, from, target)
+            && pos.en_passant_is_safe(from, target)
         {
             list.push(Move::new(from, target, MoveKind::EnPassant));
         }
@@ -356,16 +356,6 @@ fn push_pawn_move(list: &mut MoveList, from: Square, to: Square) {
     } else {
         list.push(Move::new(from, to, MoveKind::Normal));
     }
-}
-
-/// Whether the en passant capture from `from` to `to` leaves our king safe,
-/// judged on the board as it would be after the capture.
-fn en_passant_is_legal(pos: &Position, from: Square, to: Square) -> bool {
-    let us = pos.side_to_move();
-    let captured = Square::from_coords(to.file(), from.rank());
-    let occupied = pos.occupied().without(from).without(captured).with(to);
-    let enemies = pos.occupied_by(!us).without(captured);
-    (pos.attackers_to(pos.king_square(us), occupied) & enemies).is_empty()
 }
 
 /// Castling moves, for standard chess and Chess960 alike. Only called when

@@ -55,7 +55,7 @@ pub use self::tt::TranspositionTable;
 use crate::board::Position;
 use crate::movegen::legal_moves;
 use crate::nnue::Evaluator;
-use crate::types::{Bitboard, Move, PieceType};
+use crate::types::{Bitboard, Move, MoveList, PieceType};
 
 /// The score of delivering mate right now. Mate in `n` plies scores
 /// `MATE - n`, so quicker mates score higher.
@@ -87,6 +87,29 @@ pub fn mate_in(score: i32) -> Option<i32> {
     })
 }
 
+/// Some of the legal moves of a position, by their places in the list that
+/// `legal_moves` gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoveChoice([u64; MoveList::CAPACITY / 64]);
+
+impl MoveChoice {
+    /// The legal moves of `pos` that are among `moves`, or `None` if there are
+    /// none.
+    pub fn of(pos: &Position, moves: &[Move]) -> Option<MoveChoice> {
+        let mut choice = MoveChoice([0; MoveList::CAPACITY / 64]);
+        for (index, mv) in legal_moves(pos).iter().enumerate() {
+            if moves.contains(mv) {
+                choice.0[index / 64] |= 1 << (index % 64);
+            }
+        }
+        (choice.0 != [0; MoveList::CAPACITY / 64]).then_some(choice)
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        self.0[index / 64] >> (index % 64) & 1 == 1
+    }
+}
+
 /// When to stop searching. Unset limits do not apply.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Limits {
@@ -110,11 +133,13 @@ pub struct Limits {
     /// exact score in `Outcome::root_scores`. Slower: there are no cutoffs at
     /// the root. Used to play below full strength.
     pub exact_root_scores: bool,
-    /// How many of the best root moves to find, each with its score and line,
-    /// for analysis (`MultiPV`); 0 counts as 1. Only the best is played, and
-    /// looking for others takes time. With `exact_root_scores` it has no
-    /// effect.
+    /// How many of the best root moves to find, each with its line and its
+    /// exact score, for analysis (`MultiPV`) and to choose among them; 0 counts
+    /// as 1. Looking for others than the best takes time. With
+    /// `exact_root_scores` it has no effect.
     pub lines: usize,
+    /// The only root moves to look at (`searchmoves`); all of them if unset.
+    pub only: Option<MoveChoice>,
 }
 
 /// The result of one completed iteration, for progress output.
@@ -143,8 +168,9 @@ pub struct Outcome {
     pub nodes: u64,
     /// The principal variation, starting with the best move.
     pub pv: Vec<Move>,
-    /// Every root move with its exact score from the deepest completed
-    /// iteration, if `Limits::exact_root_scores` was set; empty otherwise.
+    /// Root moves with their exact scores from the deepest completed
+    /// iteration: every one if `Limits::exact_root_scores` was set, the best
+    /// few if `Limits::lines` asked for several, none otherwise.
     pub root_scores: Vec<(Move, i32)>,
 }
 
@@ -389,7 +415,19 @@ fn deepen(
 
     // Until an iteration completes, any legal move will have to do.
     let checkers = root.checkers();
-    let root_moves = legal_moves(root);
+    let mut root_moves = legal_moves(root);
+    // Moves that the search is to leave out altogether.
+    let mut barred = Vec::new();
+    if let Some(only) = limits.only {
+        let mut places = 0..;
+        root_moves.retain(|mv| {
+            let chosen = places.next().is_some_and(|index| only.contains(index));
+            if !chosen {
+                barred.push(mv);
+            }
+            chosen
+        });
+    }
     let mut outcome = Outcome {
         best_move: root_moves.first().copied(),
         score: DRAW,
@@ -423,6 +461,7 @@ fn deepen(
     for depth in 1..=max_depth {
         let previous = std::mem::take(&mut lines);
         searcher.set_aside.clear();
+        searcher.set_aside.extend(&barred);
         for index in 0..line_count {
             let guide = previous.get(index);
             searcher.prev_pv = guide.map_or(Vec::new(), |line| line.pv.clone());
@@ -449,6 +488,8 @@ fn deepen(
                 outcome.best_move = line.pv.first().copied();
                 outcome.score = line.score;
                 outcome.pv.clone_from(&line.pv);
+                // Those of the last iteration no longer say what is best.
+                outcome.root_scores.clear();
                 report(&Report {
                     depth,
                     score: line.score,
@@ -478,13 +519,19 @@ fn deepen(
             soft_time = Some(new_soft);
             searcher.hard_time = Some(new_hard);
         }
+        let root_scores = if line_count > 1 {
+            let scored = |line: &Line| Some((*line.pv.first()?, line.score));
+            lines.iter().filter_map(scored).collect()
+        } else {
+            std::mem::take(&mut searcher.root_scores)
+        };
         outcome = Outcome {
             best_move,
             score,
             depth,
             nodes: searcher.nodes,
             pv,
-            root_scores: std::mem::take(&mut searcher.root_scores),
+            root_scores,
         };
         for (index, line) in lines.iter().enumerate() {
             report(&Report {
