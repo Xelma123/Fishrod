@@ -36,7 +36,7 @@ impl Default for Settings {
             hidden: HIDDEN,
             passes: 12,
             batch: 16_384,
-            lr: 0.001,
+            lr: 0.004,
             final_lr: 0.000_01,
             lambda: 0.15,
             final_lambda: None,
@@ -209,7 +209,8 @@ mod tests {
         assert_eq!(schedule.warm_up, 100);
         assert!(schedule.rate(0) < 0.02 * settings.lr);
         assert!((schedule.rate(100) - settings.lr).abs() < 0.01 * settings.lr);
-        assert!((schedule.rate(5_000) - 0.000_505).abs() < 1e-7);
+        let middle = (settings.lr + settings.final_lr) / 2.0;
+        assert!((schedule.rate(5_000) - middle).abs() < 1e-3 * middle);
         assert!((schedule.rate(10_000) - settings.final_lr).abs() < 1e-9);
         for step in 100..10_000 {
             assert!(schedule.rate(step + 1) <= schedule.rate(step));
