@@ -12,7 +12,8 @@
 //!
 //! A score rises whenever the move causes a cutoff and falls whenever it is
 //! tried in vain before another move does. The scores are kept for the whole
-//! game: the next search looks at much the same positions.
+//! game, since the next search looks at much the same positions, but they fade
+//! from one search to the next.
 
 use crate::board::Position;
 use crate::types::{Bitboard, Color, Move, Piece, Square};
@@ -153,6 +154,18 @@ impl History {
         self.continuations.as_flattened_mut().fill([0; 64]);
     }
 
+    /// Forgets a quarter of everything, before the next search: what it finds
+    /// out itself counts for more.
+    pub(super) fn fade(&mut self) {
+        let quiets = self.quiets.as_flattened_mut().as_flattened_mut();
+        let continuations = self.continuations.as_flattened_mut();
+        for scores in quiets.iter_mut().chain(continuations) {
+            for score in scores {
+                *score = *score / 4 * 3;
+            }
+        }
+    }
+
     /// What is known about the quiet moves of `side` in `context`.
     pub(super) fn quiets_of<'a>(&'a self, side: Color, context: &'a Context) -> QuietScores<'a> {
         QuietScores {
@@ -289,6 +302,8 @@ mod tests {
             (-MAX_HISTORY..=-MAX_HISTORY * 9 / 10).contains(&low),
             "{low}"
         );
+        history.fade();
+        assert_eq!(history.quiet(&pos, mv, &before), low / 4 * 3);
         history.clear();
         assert_eq!(history.quiet(&pos, mv, &before), 0);
     }

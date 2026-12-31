@@ -2,7 +2,7 @@
 // uses. Build it first with tools/build-web.sh, then: node web/test.mjs
 //
 // Given the node count of the native `fishrod bench`, it also checks that
-// the WebAssembly build searches exactly the same: node web/test.mjs 3585216
+// the WebAssembly build searches exactly the same: node web/test.mjs 3604702
 
 import { readFile } from "node:fs/promises";
 import { loadEngine } from "./www/fishrod.js";

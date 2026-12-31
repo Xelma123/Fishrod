@@ -816,6 +816,17 @@ mod tests {
     }
 
     #[test]
+    fn a_draw_is_seen_where_the_search_ends() {
+        // A queen up, but every quiet move is the hundredth in a row: with one
+        // ply to look ahead the draw comes just where the search stops.
+        let outcome = run("6k1/8/8/8/8/8/6P1/Q5K1 w - - 99 80", 1);
+        assert!(best_move(&outcome).starts_with("g2"), "{outcome:?}");
+        assert!(outcome.score > 0);
+        let outcome = run("6k1/8/8/8/8/8/8/Q5K1 w - - 99 80", 1);
+        assert_eq!(outcome.score, DRAW);
+    }
+
+    #[test]
     fn an_advantage_that_cannot_win_is_no_advantage() {
         // The bishop does not control the corner where the pawn promotes.
         assert_eq!(run("7k/8/5K2/7P/8/3B4/8/8 w - - 0 1", 8).score, DRAW);

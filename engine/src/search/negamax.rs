@@ -190,6 +190,7 @@ impl<'a> Searcher<'a> {
         seat: Seat<'a>,
     ) -> Searcher<'a> {
         state.evaluator.reset(root);
+        state.history.fade();
         Searcher {
             tt,
             state,
@@ -338,6 +339,12 @@ impl<'a> Searcher<'a> {
     ) -> i32 {
         self.state.desks[ply].pv.clear();
         if depth <= 0 {
+            // From here on only captures are looked at, after which nothing
+            // can repeat: a draw has to be noticed now.
+            if ply > 0 && self.is_draw(pos, checkers) {
+                self.visit();
+                return DRAW;
+            }
             return self.quiescence(pos, Some(checkers), alpha, beta, ply);
         }
         if self.visit() {
@@ -347,8 +354,9 @@ impl<'a> Searcher<'a> {
         // Whether any move is left out, so that the result does not hold for
         // the position as such.
         let partial = excluded.is_some() || (ply == 0 && !self.set_aside.is_empty());
-        // At the root a move must be found even in a drawn position.
-        if ply > 0 && excluded.is_none() && (self.is_repetition(pos) || endgame::is_drawn(pos)) {
+        // At the root a move must be found even in a drawn position. The table
+        // is not asked: it does not know what has been played before.
+        if ply > 0 && excluded.is_none() && self.is_draw(pos, checkers) {
             return DRAW;
         }
         if ply >= MAX_PLY - 1 {
@@ -362,14 +370,7 @@ impl<'a> Searcher<'a> {
         // has to show that it fails high or low.
         let pv_node = beta - alpha > 1;
 
-        // Out of check, the fifty-move rule makes this a draw whatever the
-        // table says, even without legal moves (a stalemate). In check, mate
-        // comes first, so the rule waits for the moves.
         let in_check = !checkers.is_empty();
-        if ply > 0 && pos.halfmove_clock() >= 100 && !in_check {
-            return DRAW;
-        }
-
         // An earlier search of this position, at least as deep as this one,
         // may already settle it. PV nodes, the root among them, are searched
         // anyway, so that the principal variation stays whole and exact.
@@ -1040,6 +1041,17 @@ impl<'a> Searcher<'a> {
             self.tt.store(pos.key(), entry, ply);
         }
         best
+    }
+
+    /// Whether `pos` is a draw where it stands in the search: by repetition, by
+    /// the fifty-move rule, or because neither side can win any more.
+    ///
+    /// Out of check the fifty-move rule holds even without legal moves (a
+    /// stalemate). In check, mate comes first, so the rule waits for the moves.
+    fn is_draw(&self, pos: &Position, checkers: Bitboard) -> bool {
+        (pos.halfmove_clock() >= 100 && checkers.is_empty())
+            || self.is_repetition(pos)
+            || endgame::is_drawn(pos)
     }
 
     /// Whether `pos` repeats an earlier position of the game or the search
