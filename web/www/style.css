@@ -16,15 +16,30 @@
   --hint: rgba(26, 28, 32, 0.26);
   --check: rgba(205, 52, 40, 0.9);
   --focus: #1f5fae;
+  --engine: #17807c;
+
+  /* What a review says about a move; always with its sign. */
+  --only: #338ced;
+  --good: #0aac23;
+  --inaccuracy: #fbb315;
+  --mistake: #f18a59;
+  --blunder: #dc3c3d;
 
   --radius: 6px;
   --gap: 16px;
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 
-  /* The board takes what the screen allows, side panel included. */
-  --board: min(calc(100vw - 32px), calc(100dvh - 236px), 720px);
+  /* The width of the evaluation bar with the gap to the board. */
+  --bar: 0px;
+  /* The board takes what the screen leaves next to the bar, the side panel (at
+     least 260px) and the gaps. */
+  --board: min(calc(100vw - 316px - var(--bar)), calc(100dvh - 236px), 720px);
 
   color-scheme: dark;
+}
+
+:root.with-bar {
+  --bar: 28px;
 }
 
 * {
@@ -91,11 +106,11 @@ button {
 .layout {
   flex: 1;
   width: 100%;
-  max-width: 1120px;
+  max-width: 1150px;
   margin: 0 auto;
   padding: 16px;
   display: grid;
-  grid-template-columns: var(--board) minmax(260px, 340px);
+  grid-template-columns: calc(var(--bar) + var(--board)) minmax(260px, 340px);
   justify-content: center;
   align-items: start;
   gap: 24px;
@@ -105,12 +120,12 @@ button {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: var(--board);
 }
 
 /* Players */
 
 .player {
+  margin-left: var(--bar);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -155,6 +170,8 @@ button {
   width: 18px;
   height: 18px;
   margin-right: -5px;
+  /* Black pieces would be lost on the dark page. */
+  filter: drop-shadow(0 0 0.6px var(--text)) drop-shadow(0 0 0.6px var(--text));
 }
 
 .captured .advantage {
@@ -181,6 +198,70 @@ button {
 @keyframes pulse {
   0%, 100% { opacity: 0.25; }
   50% { opacity: 1; }
+}
+
+/* Evaluation bar: white's share of the winning chances. */
+
+.board-row {
+  display: flex;
+  justify-content: space-between;
+}
+
+.bar {
+  position: relative;
+  display: flex;
+  flex-direction: column-reverse;
+  width: 20px;
+  height: var(--board);
+  border-radius: 3px;
+  overflow: hidden;
+  background: #3a3f46;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 20px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.bar.flipped {
+  flex-direction: column;
+}
+
+.bar-white,
+.bar-black {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  white-space: nowrap;
+}
+
+.bar-white {
+  flex: 0 0 var(--white, 50%);
+  justify-content: flex-end;
+  background: var(--text);
+  color: var(--surface);
+  transition: flex-basis 300ms ease-out;
+}
+
+.bar-black {
+  flex: 1;
+}
+
+.bar.flipped .bar-white {
+  justify-content: flex-start;
+}
+
+.bar.flipped .bar-black {
+  justify-content: flex-end;
+}
+
+/* The middle: an even position */
+.bar::after {
+  content: "";
+  position: absolute;
+  inset: calc(50% - 1px) 0 auto;
+  height: 2px;
+  background: var(--mark-strong);
 }
 
 /* Board */
@@ -321,6 +402,67 @@ button {
   color: #2d5fae;
 }
 
+/* The engine's best move, and the one that should have been played */
+.mark.engine {
+  color: var(--engine);
+}
+
+.mark.better {
+  color: var(--good);
+}
+
+/* A sign for the last move, on the corner of its square */
+.badge circle {
+  fill: var(--sign);
+  stroke: var(--surface);
+  stroke-width: 3;
+}
+
+.badge text {
+  fill: var(--sign-text, #fff);
+  font: 700 25px var(--font);
+}
+
+.only {
+  --sign: var(--only);
+}
+
+.best {
+  --sign: var(--good);
+}
+
+.inaccuracy {
+  --sign: var(--inaccuracy);
+  --sign-text: #0b0b0b;
+}
+
+.mistake {
+  --sign: var(--mistake);
+  --sign-text: #0b0b0b;
+}
+
+.blunder {
+  --sign: var(--blunder);
+}
+
+.sign {
+  display: inline-grid;
+  place-items: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 3px;
+  border-radius: 9px;
+  background: var(--sign);
+  color: var(--sign-text, #fff);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.sign:empty {
+  display: none;
+}
+
 .coord {
   position: absolute;
   z-index: 2;
@@ -390,9 +532,8 @@ button {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  /* Line up with the board, between the two player bars. */
-  margin-top: 38px;
-  max-height: var(--board);
+  /* As high as the board with the two player bars. */
+  max-height: calc(var(--board) + 76px);
 }
 
 /* The offer to switch to a new version */
@@ -405,42 +546,351 @@ button {
   border-bottom: 1px solid var(--line);
 }
 
+/* The two views: playing and analysing */
+
+.tabs {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.tabs button {
+  min-height: 32px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.tabs button:hover {
+  color: var(--text);
+}
+
+.tabs button[aria-pressed="true"] {
+  background: var(--line);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* The review of a game */
+
+.summary {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.summary-side {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 8px;
+  align-items: center;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.summary-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.summary-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.summary-color {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border: 1px solid var(--text-dim);
+  border-radius: 2px;
+}
+
+.summary-color.w {
+  background: var(--text);
+}
+
+.summary-value {
+  font-size: 17px;
+}
+
+.summary-counts {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: space-between;
+}
+
+.summary-count {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-dim);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.graph {
+  position: relative;
+  flex: none;
+  height: 52px;
+  border-radius: 4px;
+  background: #3a3f46;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+.graph svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: 4px;
+}
+
+.graph path {
+  fill: var(--text);
+}
+
+/* The middle: an even position */
+.graph::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  inset: 50% 0 auto;
+  height: 1px;
+  background: var(--mark-strong);
+}
+
+.graph-dots {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+}
+
+.graph-dot {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  margin: -4px;
+  border-radius: 50%;
+  background: var(--sign);
+  box-shadow: 0 0 0 2px var(--surface);
+}
+
+.graph-cursor {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--engine);
+}
+
+.graph-tip {
+  position: absolute;
+  z-index: 3;
+  bottom: calc(100% + 4px);
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface-raised);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.card {
+  flex: none;
+  min-height: 88px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  font-size: 13px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+}
+
+.card-scores {
+  margin-left: auto;
+  color: var(--text-dim);
+  font-size: 12px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.card-text {
+  margin: 4px 0;
+  color: #cfc4b0;
+}
+
+.card-better {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: #53c556;
+  font: inherit;
+  cursor: pointer;
+}
+
+.card-better.mild {
+  color: var(--text-dim);
+}
+
+.card-better b {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* A review at work: the button shows how far it has come. */
+.button.working {
+  position: relative;
+  overflow: hidden;
+  border-color: var(--line);
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.button.working::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: var(--progress);
+  height: 3px;
+  background: #2fa39e;
+  transition: width 200ms linear;
+}
+
+.headline {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .status {
   margin: 0;
   min-height: 22px;
   font-weight: 600;
 }
 
+.depth {
+  color: var(--text-dim);
+  font-size: 13px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The engine's best lines */
+
+.lines {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+}
+
+.score {
+  flex: 0 0 50px;
+  border-radius: 3px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
+  text-align: center;
+}
+
+.score.white {
+  background: var(--text);
+  color: var(--surface);
+}
+
+.score.black {
+  background: #3a3f46;
+}
+
+.line-moves {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.line-moves .number,
+.alternative .number {
+  margin: 0 1px 0 4px;
+}
+
+.number,
+.bracket {
+  color: var(--text-faint);
+}
+
+/* A move as text that can be tapped */
+.move {
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+button.move {
+  cursor: pointer;
+}
+
+button.move:hover {
+  background: var(--surface-raised);
+}
+
+.line-moves .move,
+.alternative .move {
+  padding: 2px 3px;
+}
+
+/* The moves of the game */
+
 .moves {
   flex: 1;
-  min-height: 120px;
-  margin: 0;
+  min-height: 90px;
   padding: 4px 0;
-  list-style: none;
   overflow-y: auto;
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
   font-variant-numeric: tabular-nums;
 }
 
-.moves li {
+.moves .row {
   display: grid;
   grid-template-columns: 36px 1fr 1fr;
   align-items: center;
   padding: 2px 4px;
-}
-
-.moves li:nth-child(even) {
-  background: rgba(255, 255, 255, 0.025);
-}
-
-.moves .number {
-  color: var(--text-faint);
-}
-
-.moves .move {
-  padding: 1px 6px;
-  border-radius: 3px;
 }
 
 .moves .move.current {
@@ -448,21 +898,280 @@ button {
   font-weight: 600;
 }
 
-.moves li.moves-empty {
-  display: block;
-  padding: 8px 4px;
-  background: none;
+.moves .tried {
+  color: var(--text-dim);
+}
+
+.moves .tried.current {
+  color: var(--text);
+}
+
+.moves .skipped {
   color: var(--text-faint);
 }
 
-.actions {
+.moves .sign {
+  min-width: 15px;
+  height: 15px;
+  margin-left: 5px;
+  font-size: 10px;
+  vertical-align: 1px;
+}
+
+.alternative {
+  margin: 2px 4px 4px 14px;
+  padding-left: 8px;
+  border-left: 2px solid var(--line);
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.moves-empty {
+  margin: 0;
+  padding: 8px 4px;
+  color: var(--text-faint);
+}
+
+/* The library of games */
+
+.games {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.game {
+  display: flex;
+  align-items: stretch;
+}
+
+.game + .game {
+  border-top: 1px solid var(--line);
+}
+
+.game-open {
+  flex: 1;
+  min-width: 0;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 8px;
+  padding: 8px 4px;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.game-open:hover {
+  background: var(--surface-raised);
+}
+
+.game-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.game-result {
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.game-result.won {
+  color: #53c556;
+}
+
+.game-result.lost {
+  color: #f0827c;
+}
+
+.game-details {
+  grid-column: 1 / -1;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.game-remove {
+  min-width: 34px;
+  padding: 0 8px;
+  border: 0;
+  background: none;
+  color: var(--text-faint);
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.game-remove:hover,
+.game-remove.confirm {
+  color: #f0827c;
+}
+
+.game-remove.confirm {
+  font-size: 13px;
+}
+
+.games-empty {
+  padding: 12px 4px;
+  color: var(--text-dim);
+}
+
+.note {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+/* Working on mistakes */
+
+.due {
+  display: inline-block;
+  min-width: 17px;
+  margin-left: 5px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: var(--engine);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 17px;
+}
+
+.lesson-text {
+  margin: 0;
+  color: #cfc4b0;
+}
+
+.lesson-text.wrong {
+  padding-left: 10px;
+  border-left: 3px solid var(--blunder);
+}
+
+.statistics {
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.statistics h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.statistics h2 span {
+  color: var(--text-dim);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.kinds {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.kind {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 80px 20px;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 0;
+  font-size: 13px;
+}
+
+.kind-track {
+  height: 10px;
+}
+
+.kind-bar {
+  display: block;
+  height: 100%;
+  border-radius: 0 4px 4px 0;
+  background: #2fa39e;
+}
+
+.kind-count {
+  color: var(--text-dim);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.advice {
+  margin: 10px 0 0;
+  color: #cfc4b0;
+  font-size: 13px;
+}
+
+/* Buttons below the moves */
+
+.actions,
+.steps {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 8px;
 }
 
-.actions-main {
-  grid-template-columns: 1fr 1fr;
+.steps .button {
+  padding-inline: 0;
+}
+
+.steps svg {
+  display: block;
+  width: 22px;
+  height: 22px;
+  margin: 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* What the engine shows, each switched on and off by itself */
+
+.toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.toggle::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border: 1px solid var(--text-faint);
+  border-radius: 50%;
+}
+
+.toggle[aria-pressed="true"] {
+  border-color: var(--text-faint);
+  color: var(--text);
+}
+
+.toggle[aria-pressed="true"]::before {
+  border-color: var(--engine);
+  background: #2fa39e;
 }
 
 /* Buttons */
@@ -483,7 +1192,11 @@ button {
   background: #282c32;
 }
 
-.button:focus-visible {
+.button:focus-visible,
+.toggle:focus-visible,
+.tabs button:focus-visible,
+button.move:focus-visible,
+.card-better:focus-visible {
   outline: 2px solid var(--text);
   outline-offset: 2px;
 }
@@ -576,7 +1289,6 @@ button {
 
 .dialog-small .button-primary {
   grid-column: 1 / -1;
-  order: -1;
 }
 
 .dialog-actions {
@@ -642,6 +1354,77 @@ button {
   outline-offset: -2px;
 }
 
+/* Adding games */
+
+.import-text {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 ui-monospace, Consolas, monospace;
+  resize: vertical;
+}
+
+.import-text:focus-visible,
+.file:focus-within {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.file {
+  position: relative;
+  justify-self: start;
+  align-self: flex-start;
+}
+
+.file input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.import-note:empty {
+  display: none;
+}
+
+.names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.names label {
+  position: relative;
+  cursor: pointer;
+}
+
+.names input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.names span {
+  display: block;
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.names input:checked + span {
+  border-color: var(--text);
+  background: var(--surface-raised);
+}
+
+.names input:focus-visible + span {
+  outline: 2px solid var(--text);
+  outline-offset: -2px;
+}
+
 .levels {
   display: flex;
   flex-direction: column;
@@ -693,7 +1476,7 @@ button {
 
 @media (orientation: landscape) and (max-height: 540px) {
   :root {
-    --board: min(calc(100dvh - 16px), calc(100vw - 260px));
+    --board: min(calc(100dvh - 16px), calc(100vw - 260px - var(--bar)));
   }
 
   .topbar,
@@ -702,9 +1485,10 @@ button {
   }
 
   .layout {
-    grid-template-columns: var(--board) minmax(0, 360px);
+    grid-template-columns: calc(var(--bar) + var(--board)) minmax(0, 360px);
     grid-template-rows: auto minmax(0, 1fr) auto;
     gap: 6px 12px;
+    flex: none;
     height: 100dvh;
     padding: 8px max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left));
   }
@@ -713,7 +1497,7 @@ button {
     display: contents;
   }
 
-  .board-frame {
+  .board-row {
     grid-area: 1 / 1 / 4 / 2;
   }
 
@@ -726,7 +1510,8 @@ button {
     height: 100%;
     margin-top: 0;
     padding: 8px 10px;
-    gap: 8px;
+    gap: 6px;
+    overflow-y: auto;
   }
 
   #player-bottom {
@@ -734,11 +1519,25 @@ button {
   }
 
   .player {
+    margin-left: 0;
     min-height: 24px;
   }
 
+  [data-screen="study"] .player,
+  [data-screen="drill"] .player {
+    display: none;
+  }
+
+  .tabs button {
+    min-height: 26px;
+  }
+
+  .line {
+    height: 23px;
+  }
+
   .moves {
-    min-height: 0;
+    min-height: 56px;
   }
 
   .button {
@@ -747,11 +1546,21 @@ button {
   }
 }
 
-/* Phones and narrow windows: everything in one column. */
+/* Phones, tablets held upright and narrow windows: everything in one column,
+   the bar above the board. */
 
-@media (max-width: 820px) and (min-height: 541px), (max-width: 820px) and (orientation: portrait) {
-  :root {
-    --board: min(calc(100vw - 24px), calc(100dvh - 190px), 640px);
+@media (max-width: 820px) and (min-height: 541px), (max-width: 820px) and (orientation: portrait),
+  (max-width: 1050px) and (max-aspect-ratio: 4/5) {
+  :root,
+  :root.with-bar {
+    --bar: 0px;
+    --board: min(calc(100vw - 24px), calc(100dvh - 190px), 720px);
+  }
+
+  /* While analysing, the room goes to what the engine says. */
+  [data-screen="study"] .player,
+  [data-screen="drill"] .player {
+    display: none;
   }
 
   .layout {
@@ -765,14 +1574,77 @@ button {
     padding-top: max(8px, env(safe-area-inset-top));
   }
 
+  .board-row {
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .bar {
+    flex-direction: row;
+    width: 100%;
+    height: 16px;
+    line-height: 16px;
+  }
+
+  .bar.flipped {
+    flex-direction: row-reverse;
+  }
+
+  .bar-white:not(:empty),
+  .bar-black:not(:empty) {
+    padding: 0 6px;
+  }
+
+  .bar-white,
+  .bar.flipped .bar-black {
+    align-items: flex-start;
+  }
+
+  .bar-black,
+  .bar.flipped .bar-white {
+    align-items: flex-end;
+  }
+
+  .bar::after {
+    inset: 0 auto 0 calc(50% - 1px);
+    width: 2px;
+    height: auto;
+  }
+
   .panel {
     margin-top: 0;
     max-height: none;
     padding: 12px;
   }
 
+  /* The steps belong next to the board, and what there is to say about the
+     move next to them. */
+  .update,
+  .tabs {
+    order: -4;
+  }
+
+  .steps,
+  [data-screen="study"] .main-actions {
+    order: -3;
+  }
+
+  .card,
+  .headline {
+    order: -2;
+  }
+
+  .graph {
+    order: -1;
+  }
+
   .moves {
-    max-height: 160px;
+    max-height: 200px;
+  }
+
+  /* The library needs no board. */
+  [data-screen="games"] .play {
+    display: none;
   }
 
   .button {
@@ -781,7 +1653,8 @@ button {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .piece.moving {
+  .piece.moving,
+  .bar-white {
     transition: none;
   }
 

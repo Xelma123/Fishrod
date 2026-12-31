@@ -14,6 +14,19 @@ export const opposite = (color) => (color === "w" ? "b" : "w");
 // Whose turn it is after `count` moves from the starting position.
 export const turnAfter = (count) => (count % 2 === 0 ? "w" : "b");
 
+// How many moves both sides together have made when a FEN's position arises.
+export function plyOf(fen) {
+  const [, turn, , , , number] = fen.split(" ");
+  return 2 * (Number(number ?? 1) - 1) + (turn === "b" ? 1 : 0);
+}
+
+// What stands before a move in a text: its number if it is white's, and if it
+// is black's only where the text `begins`. White's moves have odd plies.
+export function moveNumber(ply, begins) {
+  if (ply % 2 === 1) return `${(ply + 1) / 2}.`;
+  return begins ? `${ply / 2}…` : "";
+}
+
 // The pieces of a FEN by square: "wK", "bP" and so on, null where there is none.
 export function parseBoard(fen) {
   const board = new Array(64).fill(null);
@@ -56,3 +69,11 @@ export function parseState(answer) {
     san: words(fields.san),
   };
 }
+
+// The letters that algebraic notation uses for the pieces in Turkish: Şah,
+// Vezir, Kale, Fil and At.
+const TURKISH = { K: "Ş", Q: "V", R: "K", B: "F", N: "A" };
+
+// A move in algebraic notation as Turkish players write it. PGN files keep the
+// English letters, which every program understands.
+export const inTurkish = (san) => san.replace(/[KQRBN]/g, (letter) => TURKISH[letter]);

@@ -35,6 +35,9 @@ const startPosition = () => ({
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Tells one game from all others.
+const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
 // The day it is here, as YYYY-MM-DD.
 export function today(now = new Date()) {
   const pad = (n) => String(n).padStart(2, "0");
@@ -48,6 +51,7 @@ export class Game {
   player = "w";
   level = DEFAULT_LEVEL;
   resigned = false;
+  id = newId();
   // The day the game began, or null if nobody knows.
   date = null;
   // The last position the engine has described; see `parseState`.
@@ -117,6 +121,7 @@ export class Game {
       this.player = player;
       this.level = level;
       this.resigned = false;
+      this.id = newId();
       this.date = today();
       // What the last game's searches have found is of no use to this one.
       this.#engine.ask("newgame").catch(() => {});
@@ -159,8 +164,8 @@ export class Game {
 
   // What to keep so that `resume` can go on with the game later.
   save() {
-    const { moves, player, level, resigned, date, position } = this;
-    return { moves: [...moves], player, level, resigned, date, fen: position.fen };
+    const { id, moves, player, level, resigned, date, position } = this;
+    return { id, moves: [...moves], player, level, resigned, date, fen: position.fen };
   }
 
   // Goes on with a saved game, or with a new one if there is none.
@@ -175,6 +180,7 @@ export class Game {
       this.level = LEVELS.some((level) => level.id === saved.level) ? saved.level : DEFAULT_LEVEL;
       this.resigned = saved.resigned === true;
       this.date = DATE.test(saved.date) ? saved.date : null;
+      if (typeof saved.id === "string") this.id = saved.id;
       // Something to look at until the engine has loaded.
       if (typeof saved.fen === "string" && saved.fen.split("/").length === 8) {
         this.position = { ...startPosition(), fen: saved.fen, board: parseBoard(saved.fen) };

@@ -2,10 +2,13 @@
 // uses. Build it first with tools/build-web.sh, then: node web/test.mjs
 //
 // Given the node count of the native `fishrod bench`, it also checks that
-// the WebAssembly build searches exactly the same: node web/test.mjs 3591886
+// the WebAssembly build searches exactly the same: node web/test.mjs 3585216
 
 import { readFile } from "node:fs/promises";
 import { loadEngine } from "./www/fishrod.js";
+import { Reviewer, summarize } from "./www/review.js";
+import { MoveTree } from "./www/tree.js";
+import { verdictText } from "./www/words.js";
 
 const engine = await loadEngine(await readFile(new URL("./www/fishrod.wasm", import.meta.url)));
 let failures = 0;
@@ -41,6 +44,19 @@ const file = engine.command('pgn [White "Ayşe"]\n\n1. e4 {!} e5 2. Nf3 1-0');
 check("a PGN file", file, file === "game 1-0\ntag White Ayşe\nmoves e2e4 e7e5 g1f3\nsan e4 e5 Nf3\n");
 const many = engine.command(`pgn ${"1. d4 d5 {a comment to make this long} *\n".repeat(20_000)}`);
 check("a large PGN file", `${many.length} characters`, many.split("game *").length === 20_001);
+
+// The page's review of a game with a well-known mistake.
+const tree = new MoveTree();
+const san = "e4 e5 Nf3 Nf6 Nxe5 Nxe4 Qe2 Nf6 Nc6+".split(" ");
+tree.follow("e2e4 e7e5 g1f3 g8f6 f3e5 f6e4 d1e2 e4f6 e5c6".split(" "), san);
+const reviewer = new Reviewer({ ask: async (command) => engine.command(command), restart() {} }, () => {});
+await reviewer.review(tree);
+const { title, text } = verdictText(tree.game[7]);
+check(
+  "review of a game",
+  `${reviewer.failure ?? `${title}: ${text}`}`,
+  title === "Büyük hata" && text === "Ac6+ açarak şah: şah kaçarken d8'deki vezir alınıyor." && summarize(tree).w.accuracy > 90
+);
 
 const bench = engine.command("bench");
 const expected = process.argv[2];

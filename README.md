@@ -65,7 +65,14 @@ The search's own numbers, such as margins and reductions, are tuned by self-play
 
 ## Web version
 
-The `web` directory holds a version of Fishrod that runs entirely in the browser: the engine compiled to WebAssembly, with a board to play against it. It is published at <https://xelma123.github.io/Fishrod/>.
+The `web` directory holds a version of Fishrod that runs entirely in the browser: the engine compiled to WebAssembly, with a board to play against it and to learn from the games:
+
+- **Analysis:** leaf through a game and try other moves, with an evaluation bar, the best lines and an arrow for the best move, each of which can be switched on and off.
+- **Review:** the engine judges every move of a game, with an accuracy for each side, a graph of the winning chances and, for every mistake, the reason in plain words: a piece left hanging, a fork, a missed mate.
+- **Games:** finished games are kept in the browser, and games from elsewhere can be added as PGN.
+- **Practice:** the player's own mistakes come back as exercises after 1, 3, 7 and 21 days.
+
+The page itself is in Turkish. It is published at <https://xelma123.github.io/Fishrod/>.
 
 ```sh
 rustup target add wasm32-wasip1

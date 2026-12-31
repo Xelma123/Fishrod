@@ -28,6 +28,22 @@
 //!   replaces the last one of its number. Answer: the latest of every number,
 //!   one below the other; none when there is no legal move. These scores are
 //!   white's view: above zero white is better, `mate -3` is black's mate.
+//! - `explain <nodes> <move> <game>`: why a move in that position is a mistake
+//!   (see `fishrod::review`), worked out with so many nodes for the position
+//!   and as many for the one after the move. Answer, one per line:
+//!   - `best score <score> depth <d> pv <moves> san <moves>`: the best line,
+//!   - `played ...`: the same for the line that begins with the move,
+//!   - `reason <r>`, which is `mated <moves>`, `misses-mate <moves>`, `loses
+//!     <pawns> <plies>`, `misses <pawns> <plies>` (material, and how much of the
+//!     line it takes), `ends <status>` (a draw at once) or `quiet
+//!     <pawns>` (none of these; what the best line would cost as well),
+//!   - `tactic <t>`, unless the reason is one of the last two: `capture
+//!     <victim>`, `fork <by> <targets>`, `skewer <front> <victim>`, `pin
+//!     <victim>`, `discovery <by> <victim>`, `discovered-check <by> <victim>`,
+//!     `defender <defender> <victim>`, `trapped <victim>`, `promotion <square>`,
+//!     `back-rank`, `smothered` or `other`, with pieces as `N` or, on their
+//!     squares, `Nf3`,
+//!   - `cause <c>` for some captures: `moved`, `ignored` or `uncovered`.
 //! - `pgn <text>`: the games in the text of a PGN file. Answer, for each game:
 //!   `game <result>`, then a `tag <name> <value>` for every tag, `fen <fen>` if
 //!   the game has another start than the usual one, `moves <moves>`, `san
@@ -52,8 +68,9 @@ use fishrod::movegen::legal_moves;
 use fishrod::notation::{parse_move, san};
 use fishrod::pgn;
 use fishrod::play::{Style, think_limits};
+use fishrod::review::{Cause, Line, Man, Reason, Tactic, explain};
 use fishrod::search::{Limits, Report, SearchState, TranspositionTable, mate_in, search};
-use fishrod::types::{Color, Move};
+use fishrod::types::{Color, Move, PieceType};
 
 /// What commands and answers pass through: a command until it is run, and its
 /// answer from then on.
@@ -136,6 +153,14 @@ fn run(command: &str, tell: impl FnMut(&str)) -> Result<String, String> {
             let game = read_game(words)?;
             Ok(analyse(&game, lines, nodes, millis, tell))
         }
+        "explain" => {
+            let nodes = number("the nodes")?;
+            let played = words.next().unwrap_or_default();
+            let game = read_game(words)?;
+            let played = parse_move(game.position(), played, false)
+                .ok_or_else(|| format!("illegal or unknown move '{played}'"))?;
+            Ok(describe_mistake(&game, played, nodes))
+        }
         "pgn" => Ok(pgn::read(args).iter().map(describe_pgn).collect()),
         "newgame" => {
             TABLE.clear();
@@ -188,6 +213,17 @@ fn write_moves(start: &Position, moves: &[Move]) -> [String; 2] {
     written
 }
 
+fn status_word(status: Status) -> &'static str {
+    match status {
+        Status::Ongoing => "ongoing",
+        Status::Checkmate => "checkmate",
+        Status::Stalemate => "stalemate",
+        Status::FiftyMoves => "fifty",
+        Status::Repetition => "repetition",
+        Status::InsufficientMaterial => "material",
+    }
+}
+
 /// The answer to `state`.
 fn describe(game: &Game) -> String {
     let pos = game.position();
@@ -196,14 +232,7 @@ fn describe(game: &Game) -> String {
         Color::White => "w",
         Color::Black => "b",
     };
-    let status = match game.status() {
-        Status::Ongoing => "ongoing",
-        Status::Checkmate => "checkmate",
-        Status::Stalemate => "stalemate",
-        Status::FiftyMoves => "fifty",
-        Status::Repetition => "repetition",
-        Status::InsufficientMaterial => "material",
-    };
+    let status = status_word(game.status());
     let [_, san] = write_moves(game.start(), game.moves());
     format!(
         "fen {}\nturn {turn}\ncheck {}\nlegal {}\nstatus {status}\nsan {san}",
@@ -290,6 +319,85 @@ fn analyse(game: &Game, lines: u64, nodes: u64, millis: u64, mut tell: impl FnMu
         report,
     );
     latest.join("\n")
+}
+
+/// The answer to `explain`.
+fn describe_mistake(game: &Game, played: Move, nodes: u64) -> String {
+    let explained = explain(game, played, nodes, &TABLE, &mut search_state());
+    let pos = game.position();
+    let sign = match pos.side_to_move() {
+        Color::White => 1,
+        Color::Black => -1,
+    };
+    let line = |name: &str, line: &Line, sign: i32, first: Option<Move>| {
+        let moves: Vec<Move> = first.iter().chain(&line.moves).copied().collect();
+        let [pv, san] = write_moves(pos, &moves);
+        let score = score_text(line.score, sign);
+        format!(
+            "{name} score {score} depth {} pv {pv} san {san}",
+            line.depth
+        )
+    };
+    let mut answer = vec![
+        line("best", &explained.best, sign, None),
+        line("played", &explained.reply, -sign, Some(played)),
+    ];
+    let (reason, tactic, cause) = match &explained.reason {
+        Reason::Mated { moves, tactic } => (format!("mated {moves}"), Some(tactic), None),
+        Reason::MissesMate { moves, tactic } => {
+            (format!("misses-mate {moves}"), Some(tactic), None)
+        }
+        Reason::Loses {
+            pawns,
+            plies,
+            tactic,
+            cause,
+        } => (format!("loses {pawns} {plies}"), Some(tactic), *cause),
+        Reason::Misses {
+            pawns,
+            plies,
+            tactic,
+        } => (format!("misses {pawns} {plies}"), Some(tactic), None),
+        Reason::Ends(status) => (format!("ends {}", status_word(*status)), None, None),
+        Reason::Quiet { pawns } => (format!("quiet {pawns}"), None, None),
+    };
+    answer.push(format!("reason {reason}"));
+    answer.extend(tactic.map(|tactic| format!("tactic {}", describe_tactic(tactic))));
+    answer.extend(cause.map(|cause| {
+        let word = match cause {
+            Cause::Moved => "moved",
+            Cause::Ignored => "ignored",
+            Cause::Uncovered => "uncovered",
+        };
+        format!("cause {word}")
+    }));
+    answer.join("\n")
+}
+
+fn describe_tactic(tactic: &Tactic) -> String {
+    let piece = |piece: PieceType| piece.to_char().to_ascii_uppercase();
+    let man = |&(piece_type, square): &Man| format!("{}{square}", piece(piece_type));
+    match tactic {
+        Tactic::Capture { victim } => format!("capture {}", man(victim)),
+        Tactic::Fork { by, targets } => {
+            let targets: Vec<String> = targets.iter().map(man).collect();
+            format!("fork {} {}", man(by), targets.join(" "))
+        }
+        Tactic::Skewer { front, victim } => format!("skewer {} {}", piece(*front), man(victim)),
+        Tactic::Pin { victim } => format!("pin {}", man(victim)),
+        Tactic::Discovery { by, victim } => format!("discovery {} {}", piece(*by), man(victim)),
+        Tactic::DiscoveredCheck { by, victim } => {
+            format!("discovered-check {} {}", piece(*by), man(victim))
+        }
+        Tactic::Defender { defender, victim } => {
+            format!("defender {} {}", piece(*defender), man(victim))
+        }
+        Tactic::Trapped { victim } => format!("trapped {}", man(victim)),
+        Tactic::Promotion { square } => format!("promotion {square}"),
+        Tactic::BackRankMate => "back-rank".to_string(),
+        Tactic::SmotheredMate => "smothered".to_string(),
+        Tactic::Other => "other".to_string(),
+    }
 }
 
 /// One game of the answer to `pgn`.
@@ -426,9 +534,9 @@ mod tests {
         // An advantage that cannot win is none, and zugzwang is recognized.
         let fortress = run("analyse 1 5000 0 fen 7k/8/5K2/7P/8/3B4/8/8 w - - 0 1").unwrap();
         assert!(fortress.contains(" score cp 0 "), "{fortress}");
-        let zugzwang = "8/8/p1p5/1p5p/1P5p/8/PPP2K1p/4R1rk w - - 0 1";
-        let mate = run(&format!("analyse 1 500000 0 fen {zugzwang}")).unwrap();
-        assert!(mate.contains(" score mate 10 "), "{mate}");
+        let zugzwang = "8/6B1/p5p1/Pp4kp/1P5r/5P1Q/4q1PK/8 w - - 0 32";
+        let won = run(&format!("analyse 1 1000000 0 fen {zugzwang}")).unwrap();
+        assert!(won.contains(" pv h3h4 "), "{won}");
         // Nothing to say about a finished game.
         assert_eq!(run("analyse 2 1000 0 f2f3 e7e5 g2g4 d8h4").unwrap(), "");
     }
@@ -439,6 +547,25 @@ mod tests {
         run("analyse 1 0 100").unwrap();
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(run("analyse 1 1000").is_err());
+    }
+
+    #[test]
+    fn mistakes_are_explained() {
+        let answer = run("explain 20000 f3d4 e2e4 e7e5 g1f3 b8c6").unwrap();
+        let lines: Vec<&str> = answer.lines().collect();
+        assert!(lines[0].starts_with("best score cp "), "{answer}");
+        assert!(lines[1].starts_with("played score cp -"), "{answer}");
+        assert!(lines[1].contains(" pv f3d4 ") && lines[1].contains(" san Nd4 "));
+        // How much exactly depends on what other tests have left in the table.
+        assert!(lines[2].starts_with("reason loses "), "{answer}");
+        assert_eq!(lines[3..], ["tactic capture Nd4", "cause moved"]);
+        // Scores are white's view, whoever made the mistake.
+        let answer = run("explain 20000 g7g5 e2e4 f7f6 d2d4").unwrap();
+        let lines: Vec<&str> = answer.lines().collect();
+        assert!(lines[1].starts_with("played score mate 1 "), "{answer}");
+        assert_eq!(lines[2..], ["reason mated 1", "tactic other"]);
+        assert!(run("explain 20000 e2e5").is_err());
+        assert!(run("explain 20000").is_err());
     }
 
     #[test]

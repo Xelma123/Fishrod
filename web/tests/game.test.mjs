@@ -195,7 +195,7 @@ test("a draw has no winner", async () => {
 });
 
 test("an engine that does not load leaves the saved game alone", async () => {
-  const saved = { moves: ["e2e4", "e7e5"], player: "w", level: "hard", resigned: false, date: "2026-12-01", fen: "8/8/8/8/8/8/8/K1k5 w - - 0 3" };
+  const saved = { id: "one", moves: ["e2e4", "e7e5"], player: "w", level: "hard", resigned: false, date: "2026-12-01", fen: "8/8/8/8/8/8/8/K1k5 w - - 0 3" };
   const { engine, game } = start(saved);
   engine.waiting.shift().reject(new EngineFailure("load", "HTTP 503"));
   await settle();
@@ -253,6 +253,8 @@ test("a game keeps the day it began", async () => {
   assert.equal(game.save().date, "2026-11-30");
   // Games saved by earlier versions do not say.
   assert.equal(start({ moves: [], player: "w", level: "easy" }).game.date, null);
+  const { id } = game;
   game.begin({ player: "w", level: "easy" });
   assert.equal(game.date, today());
+  assert.notEqual(game.id, id);
 });

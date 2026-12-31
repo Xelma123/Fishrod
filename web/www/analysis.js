@@ -7,23 +7,45 @@ import { Cancelled } from "./engine.js";
 // from the usual one if that is null.
 export const gameWords = ({ fen = null, moves = [] }) => (fen ? `fen ${fen} moves ` : "") + moves.join(" ");
 
-// Reads a line of the engine's analysis (see `analyse` in web/src/lib.rs).
-// The score is white's view, either { cp } or { mate }.
-export function parseLine(text) {
+// Reads a line that the engine has found: `<words> pv <moves> san <moves>`, the
+// words being names and their values. The score is white's view, either { cp }
+// or { mate }.
+function parseMoves(text) {
   const [head, line] = text.split(" pv ");
   const words = head.split(" ");
-  const after = (name) => words[words.indexOf(name) + 1];
-  const number = (name) => Number(after(name));
-  const kind = after("score");
+  const number = (name) => Number(words[words.indexOf(name) + 1]);
+  const kind = words[words.indexOf("score") + 1];
   const [uci, san] = line.split(" san ").map((moves) => moves.split(" "));
+  return { score: { [kind]: number(kind) }, depth: number("depth"), uci, san, number };
+}
+
+// Reads a line of the engine's analysis (see `analyse` in web/src/lib.rs).
+export function parseLine(text) {
+  const { score, depth, uci, san, number } = parseMoves(text);
+  return { number: number("line"), depth, nodes: number("nodes"), time: number("time"), score, uci, san };
+}
+
+// Reads the engine's answer to `explain` (see web/src/lib.rs): the best line,
+// the one that begins with the move played, and what the reason is. `tactic`
+// has a name and the pieces that take part, as in "Nf3", or is null.
+export function parseExplanation(answer) {
+  const fields = new Map(answer.split("\n").map((line) => [line.split(" ", 1)[0], line]));
+  const words = (name) => fields.get(name)?.split(" ").slice(1) ?? null;
+  const line = (name) => {
+    const { score, depth, uci, san } = parseMoves(fields.get(name));
+    return { score, depth, uci, san };
+  };
+  const [reason, ...numbers] = words("reason");
+  const tactic = words("tactic");
   return {
-    number: number("line"),
-    depth: number("depth"),
-    nodes: number("nodes"),
-    time: number("time"),
-    score: { [kind]: number(kind) },
-    uci,
-    san,
+    best: line("best"),
+    played: line("played"),
+    reason,
+    // A number of moves until mate, or of pawns and of moves; or how the game
+    // has ended.
+    details: numbers.map((word) => (/^\d+$/.test(word) ? Number(word) : word)),
+    tactic: tactic && { name: tactic[0], men: tactic.slice(1) },
+    cause: words("cause")?.[0] ?? null,
   };
 }
 
