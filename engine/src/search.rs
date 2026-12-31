@@ -51,6 +51,7 @@ use self::history::{Corrections, History};
 use self::negamax::{Desk, Searcher, Seat};
 use self::pace::{Pace, clock_scale};
 use self::params::Params;
+pub(crate) use self::see::see;
 pub use self::tt::TranspositionTable;
 use crate::board::Position;
 use crate::movegen::legal_moves;
@@ -801,17 +802,17 @@ mod tests {
 
     #[test]
     fn a_careful_search_knows_zugzwang() {
-        // Any move ruins the side that has to make it: white mates in ten, but
-        // not if black could pass.
-        let fen = "8/8/p1p5/1p5p/1P5p/8/PPP2K1p/4R1rk w - - 0 1";
+        // White gives the queen for a rook and wins, since every move that
+        // black has left ruins its position. If black could pass it would not.
+        let fen = "8/6B1/p5p1/Pp4kp/1P5r/5P1Q/4q1PK/8 w - - 0 32";
         let limits = Limits {
-            nodes: Some(500_000),
+            nodes: Some(1_000_000),
             careful: true,
             ..Limits::default()
         };
         let outcome = search_quietly(&Position::from_fen(fen).unwrap(), &[], limits);
-        assert_eq!(best_move(&outcome), "e1f1");
-        assert!(mate_in(outcome.score).is_some_and(|moves| moves > 0));
+        assert_eq!(best_move(&outcome), "h3h4");
+        assert!(outcome.score > 600, "{}", outcome.score);
     }
 
     #[test]

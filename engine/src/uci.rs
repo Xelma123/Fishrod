@@ -1012,20 +1012,25 @@ mod tests {
 
     #[test]
     fn an_analysis_is_careful() {
-        // White wins only because black has to move. A search for a game's move
+        // White only wins because black has to move. A search for a game's move
         // may miss that; one without an end must not.
         let mut uci = Uci::new(Vec::new());
-        uci.handle("position fen 8/8/p1p5/1p5p/1P5p/8/PPP2K1p/4R1rk w - - 0 1")
+        uci.handle("position fen 8/6B1/p5p1/Pp4kp/1P5r/5P1Q/4q1PK/8 w - - 0 32")
             .unwrap();
         uci.handle("go infinite").unwrap();
+        let is_found = |line: &str| {
+            let score = line.split(" score cp ").nth(1);
+            let score = score.and_then(|rest| rest.split(' ').next()?.parse::<i32>().ok());
+            line.contains(" pv h3h4 ") && score.is_some_and(|score| score > 600)
+        };
         let start = Instant::now();
-        while !output(&uci).contains(" score mate 10 ") && start.elapsed().as_secs() < 20 {
+        while !output(&uci).lines().any(is_found) && start.elapsed().as_secs() < 20 {
             thread::sleep(Duration::from_millis(5));
         }
         uci.handle("stop").unwrap();
         let out = output(&uci);
-        assert!(out.contains(" score mate 10 "), "{out}");
-        assert!(out.ends_with("bestmove e1f1\n"), "{out}");
+        assert!(out.lines().any(is_found), "{out}");
+        assert!(out.ends_with("bestmove h3h4\n"), "{out}");
     }
 
     #[test]

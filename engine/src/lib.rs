@@ -16,6 +16,7 @@ pub mod notation;
 pub mod openings;
 pub mod pgn;
 pub mod play;
+pub mod review;
 pub mod search;
 pub mod selfplay;
 #[cfg(feature = "tune")]

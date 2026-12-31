@@ -22,7 +22,7 @@ const MAX_SWAPS: usize = 32;
 /// The material balance of `mv` for the side making it, in centipawns,
 /// after the best sequence of recaptures on its target square. Quiet moves
 /// and castling score 0 unless the moved piece can be taken.
-pub(super) fn see(pos: &Position, mv: Move) -> i32 {
+pub(crate) fn see(pos: &Position, mv: Move) -> i32 {
     if mv.kind() == MoveKind::Castle {
         return 0;
     }
