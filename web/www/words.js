@@ -18,6 +18,7 @@ const located = (man) => `${on(man.slice(1))}ki ${pieceOf(man)}`;
 const listed = (words) => (words.length > 1 ? `${words.slice(0, -1).join(", ")} ve ${words.at(-1)}` : words[0]);
 
 export const LABEL_NAMES = {
+  brilliant: "Dahice hamle",
   only: "Tek doğru hamle",
   best: "En iyi hamle",
   excellent: "Mükemmel",
@@ -129,6 +130,10 @@ export function verdictText(node) {
   const { verdict, why, parent, checked } = node;
   const best = parent.checked.san[0];
   const title = LABEL_NAMES[verdict.label];
+  if (verdict.label === "brilliant") {
+    const next = checked.san.length > 0 ? ` Beklenen devam: ${moves(checked.san, 3)}.` : "";
+    return { title, text: `Taş feda ediyor ve feda doğru.${next}`, better: null };
+  }
   if (verdict.label === "only") return { title, text: "Diğer bütün hamleler çok daha kötüydü.", better: null };
   if (verdict.label === "best") return { title, text: "Fishrod da bunu oynardı.", better: null };
   if (verdict.label === "excellent") return { title, text: "En iyi hamleyle neredeyse aynı değerde.", better: best };

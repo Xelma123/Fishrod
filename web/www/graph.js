@@ -8,7 +8,7 @@ import { scoreText } from "./score.js";
 import { LABEL_NAMES } from "./words.js";
 
 const NS = "http://www.w3.org/2000/svg";
-const DOTS = ["mistake", "blunder"];
+const DOTS = ["brilliant", "mistake", "blunder"];
 
 export class Graph {
   #el;

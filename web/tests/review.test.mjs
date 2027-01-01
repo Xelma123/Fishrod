@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { parseExplanation } from "../www/analysis.js";
 import { Cancelled, EngineFailure } from "../www/engine.js";
-import { Reviewer, accuracy, isMistake, judge, summarize } from "../www/review.js";
+import { Reviewer, accuracy, isMistake, judge, packReview, summarize, unpackReview } from "../www/review.js";
 import { MoveTree } from "../www/tree.js";
 import { reasonText, verdictText } from "../www/words.js";
 
@@ -24,7 +24,7 @@ const GLANCES = [
   [["e7e5", 30], ["g8f6", 40]],
   [["g1f3", 30], ["d2d4", 10]],
   [["b8c6", -20], ["g7g6", 300]],
-  [["f1c4", 0], ["g1f3", -20]],
+  [["f1c4", 0], ["g1f3", -80]],
   [["g7g6", -10], ["d8e7", 500]],
   [["h5f7", "mate 1"], ["g1f3", 0]],
 ];
@@ -34,12 +34,15 @@ class StandIn {
   restarts = 0;
   // Answers wait as long as this is not null.
   waiting = null;
+  // How much moves offer, by their number in the game.
+  offers = {};
 
   async ask(command) {
     this.asked.push(command);
     if (this.waiting) await new Promise((resolve, reject) => this.waiting.push({ resolve, reject }));
     const words = command.trim().split(" ");
-    const moves = words.slice(words[0] === "explain" ? 3 : words[0] === "state" ? 1 : 4);
+    const moves = words.slice({ explain: 3, analyse: 4 }[words[0]] ?? 1);
+    if (words[0] === "sacrifice") return String(this.offers[moves.length] ?? 0);
     if (words[0] === "state") {
       const status = moves.length === GAME.length ? "checkmate" : "ongoing";
       return `fen 8/8/8/8/8/8/8/8 b - - 0 4\nturn b\ncheck 1\nlegal \nstatus ${status}\nsan ${san(moves)}`;
@@ -103,6 +106,99 @@ test("a whole game is judged", async () => {
   const summary = summarize(tree);
   assert.deepEqual(summary.b.counts, { best: 1, only: 1, blunder: 1 });
   assert.ok(summary.w.accuracy > 98 && summary.b.accuracy < 60);
+});
+
+test("a sound sacrifice is brilliant, after a longer look", async () => {
+  const { tree, engine, reviewer } = start();
+  // So do the queen's move, which something else was better than, and black's
+  // blunder.
+  engine.offers = { 3: 9, 5: 3, 6: 2 };
+  await reviewer.review(tree, "w");
+  assert.deepEqual(
+    tree.game.map(({ verdict }) => verdict.label),
+    ["best", "best", "excellent", "only", "brilliant", "blunder", "only"]
+  );
+  const looks = engine.asked.filter((command) => command.startsWith("analyse 2 200000 "));
+  assert.ok(looks.length >= 2 && looks.length <= 4, "only where something was offered");
+  assert.deepEqual(summarize(tree).w.counts, { best: 1, excellent: 1, brilliant: 1, only: 1 });
+  assert.match(verdictText(tree.game[4]).text, /^Taş feda ediyor ve feda doğru\. Beklenen devam: /);
+  // It is stored with the game.
+  const again = new MoveTree();
+  again.follow(GAME, GAME.map((move) => SAN[move]));
+  unpackReview(again, packReview(tree));
+  assert.deepEqual(again.game.map(({ verdict }) => verdict), tree.game.map(({ verdict }) => verdict));
+});
+
+test("moves are judged while the game is being played", async () => {
+  const { tree, engine, reviewer } = start(GAME.slice(0, 1));
+  const names = GAME.map((move) => SAN[move]);
+  const labels = ({ game }) => game.map(({ verdict }) => verdict?.label ?? null);
+  const play = async (count) => {
+    tree.follow(GAME.slice(0, count), names);
+    await reviewer.follow(tree, tree.end, "b");
+    return labels(tree).at(-1);
+  };
+  // Of the opponent's moves nothing is told, though they are looked at.
+  assert.equal(await play(1), null);
+  assert.notEqual(tree.end.checked, null);
+  assert.equal(await play(2), "best");
+  assert.equal(await play(3), null);
+  assert.ok(engine.asked.every((command) => !command.startsWith("explain")));
+  assert.equal(await play(4), "only");
+  // Unless they are brilliant.
+  engine.offers = { 5: 3 };
+  assert.equal(await play(5), "brilliant");
+  assert.equal(await play(6), "blunder");
+  assert.equal(tree.end.why.reason, "mated");
+  assert.equal(engine.restarts, 0, "it stays ready for the next move");
+
+  // All of this is still there when the page is opened again.
+  const again = new MoveTree();
+  again.follow(GAME.slice(0, 6), names);
+  unpackReview(again, packReview(tree), "b");
+  assert.deepEqual(labels(again), [null, "best", null, "only", "brilliant", "blunder"]);
+  assert.deepEqual(labels(again), labels(tree));
+  // What was never looked at is left out.
+  unpackReview(again, packReview(tree).slice(0, 4), "b");
+  assert.deepEqual(labels(again), [null, "best", null, null, null, null]);
+
+  // The review of the whole game only has to look at what is missing.
+  const { length } = engine.asked;
+  await reviewer.review(tree);
+  assert.ok(labels(tree).every((label) => label !== null));
+  assert.ok(engine.asked.slice(length).every((command) => !/^(analyse 2 6|sacrifice)/.test(command)));
+});
+
+test("a move whose judgement is cut short has no verdict", async () => {
+  const { tree, engine, reviewer } = start(GAME.slice(0, 6));
+  await reviewer.follow(tree, tree.end.parent, "b");
+  // The blunder has been glanced at when the player looks at something else.
+  const { ask } = engine;
+  engine.ask = async (command) => {
+    if (command.startsWith("explain")) reviewer.stop();
+    return ask.call(engine, command);
+  };
+  await reviewer.follow(tree, tree.end, "b");
+  assert.notEqual(tree.end.checked, null);
+  assert.equal(tree.end.verdict, null);
+  // Later it is finished.
+  engine.ask = ask;
+  await reviewer.follow(tree, tree.end, "b");
+  assert.equal(tree.end.verdict.label, "blunder");
+
+  // A move that has been taken back is of no interest any more.
+  const gone = tree.end;
+  tree.follow(GAME.slice(0, 4));
+  gone.verdict = null;
+  await reviewer.follow(tree, gone, "b");
+  assert.equal(gone.verdict, null);
+  // And an engine that breaks down is no reason to stop playing.
+  engine.ask = async () => {
+    throw new EngineFailure("crash", "unreachable");
+  };
+  tree.end.verdict = tree.end.offer = null;
+  await reviewer.follow(tree, tree.end, "b");
+  assert.deepEqual([tree.end.verdict, reviewer.failure, reviewer.progress], [null, null, null]);
 });
 
 test("looks that contradict each other are taken again", async () => {
@@ -176,9 +272,9 @@ test("a failure ends the review and is told", async () => {
 });
 
 test("moves are judged by the chances they give away", () => {
-  const verdict = (before, after, { best = "a2a3", second = null, ply = 1, last = null } = {}) => {
-    const parent = { move: last, checked: { chances: before, uci: [best], second } };
-    return judge({ ply, move: "d2d4", parent, checked: { chances: after } });
+  const verdict = (before, after, { best = "a2a3", second = null, ply = 1, last = null, offer = 0, isSure = true } = {}) => {
+    const parent = { move: last, checked: { chances: before, uci: [best], second, isSure } };
+    return judge({ ply, move: "d2d4", parent, offer, checked: { chances: after, isSure } });
   };
   assert.deepEqual([55, 52, 48, 42, 30].map((after) => verdict(55, after).label), ["excellent", "good", "inaccuracy", "mistake", "blunder"]);
   // Black's chances are the other way round.
@@ -187,6 +283,19 @@ test("moves are judged by the chances they give away", () => {
   // The engine's own choice costs nothing, whatever it says afterwards.
   assert.deepEqual(verdict(60, 50, { best: "d2d4" }), { loss: 0, label: "best" });
   assert.equal(verdict(60, 60, { best: "d2d4", second: 40 }).label, "only");
+  // A sacrifice is brilliant if nothing else was as good, and if the game was
+  // not won without it and is not lost with it.
+  const offered = (before, after, more) => verdict(before, after, { offer: 3, ...more }).label;
+  assert.equal(offered(60, 60, { best: "d2d4", second: 54 }), "brilliant");
+  assert.equal(offered(60, 60, { best: "d2d4", second: 57 }), "best", "not needed");
+  assert.equal(offered(60, 59), "excellent", "not needed either");
+  assert.equal(offered(50, 58), "brilliant", "better than the engine thought");
+  assert.equal(offered(60, 52), "inaccuracy");
+  assert.equal(offered(40, 40, { best: "d2d4", second: 20 }), "only", "lost with it");
+  assert.equal(offered(98, 98, { best: "d2d4", second: 90 }), "best", "won without it");
+  assert.equal(offered(100, 100, { best: "d2d4", second: 60 }), "brilliant");
+  assert.equal(offered(60, 60, { best: "d2d4" }), "best", "the only legal move");
+  assert.equal(offered(60, 60, { best: "d2d4", second: 50, isSure: false }), "best", "only glanced at");
   // Not when it only takes back.
   assert.equal(verdict(60, 60, { best: "d2d4", second: 40, last: "e5d4" }).label, "best");
 });

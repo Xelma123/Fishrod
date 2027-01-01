@@ -9,6 +9,7 @@
 import { gameWords } from "./analysis.js";
 import { fromSquare, parseState, squareName, toSquare } from "./chess.js";
 import { Cancelled } from "./engine.js";
+import { summarize } from "./review.js";
 import { MoveTree } from "./tree.js";
 
 // How long the engine looks at one position, in milliseconds. What it finds
@@ -226,8 +227,8 @@ export class Study {
     this.#analyst.stop();
     this.#target = null;
     if (wanted === 0 || (node.found?.done && node.found.wanted >= wanted)) return;
-    // A review of the game has looked at this position already (review.js).
-    if (wanted === 1 && node.checked) return;
+    // A review of the whole game has looked at this position already.
+    if (wanted === 1 && node.checked && summarize(this.tree)) return;
     const target = { node, wanted };
     this.#target = target;
     await this.#pause(DELAY_MS);

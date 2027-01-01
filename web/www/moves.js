@@ -6,12 +6,12 @@ import { element } from "./dom.js";
 import { SIGNS, signOf } from "./report.js";
 
 // All that the list depends on, except for which move is the current one.
-function contentOf(tree, isOpen, hint) {
+function contentOf(tree, { isOpen, hint, labelOf }) {
   const parts = [isOpen, hint];
   const rest = [tree.root];
   while (rest.length > 0) {
     const node = rest.pop();
-    parts.push(node, node.san, node.played, node.verdict?.label);
+    parts.push(node, node.san, node.played, labelOf(node));
     rest.push(...node.children);
   }
   return parts;
@@ -25,6 +25,7 @@ export class MoveList {
   #elements = new Map();
   #nodes = new Map();
   #current = null;
+  #labelOf = () => null;
 
   // `onPick` is called with the node of a move that is tapped.
   constructor(el, onPick) {
@@ -39,12 +40,14 @@ export class MoveList {
 
   // Shows the moves of a tree, the one of the node `at` as the current one.
   // With `isOpen` the moves can be tapped and alternatives are shown, otherwise
-  // it is only the game. `hint` is what to write when there are no moves. While
-  // the current move has no name yet the list stays as it is.
-  show(tree, at, { isOpen, hint }) {
+  // it is only the game. `hint` is what to write when there are no moves, and
+  // `labelOf` tells what a review has made of a move, or null. While the
+  // current move has no name yet the list stays as it is.
+  show(tree, at, { isOpen, hint, labelOf }) {
     if (at.parent && !at.san) return;
+    this.#labelOf = labelOf;
     // Leafing through a long game does not have to build the list each time.
-    const content = contentOf(tree, isOpen, hint);
+    const content = contentOf(tree, { isOpen, hint, labelOf });
     if (content.length !== this.#content.length || content.some((part, i) => part !== this.#content[i])) {
       this.#content = content;
       this.#build(tree, isOpen, hint);
@@ -86,7 +89,7 @@ export class MoveList {
     const el = element(isOpen ? "button" : "span", node.played ? "move" : "move tried", inTurkish(node.san));
     if (isOpen) el.type = "button";
     // Good moves need no sign: the list would be full of them.
-    const label = isOpen ? node.verdict?.label : null;
+    const label = this.#labelOf(node);
     if (SIGNS[label] && label !== "best") el.append(signOf(label));
     this.#elements.set(node, el);
     this.#nodes.set(el, node);

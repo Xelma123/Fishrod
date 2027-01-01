@@ -6,7 +6,7 @@
 // where it is pressed to the one where it is let go, or a circle when both are
 // the same. Shift draws in red, Alt or Ctrl in blue; drawing a mark again
 // removes it. A new position or a left click clears them all. The page can
-// draw an arrow of its own below those (`point`), and a sign on a square
+// draw an arrow of its own below those (`point`), and signs on squares
 // (`badge`).
 
 import { FILES, fromSquare, squareName, toSquare } from "./chess.js";
@@ -56,10 +56,12 @@ export class Board {
   // Arrows and circles: { from, to, color }; and the one being drawn.
   #marks = [];
   #marking = null;
-  // The arrow that `point` draws, { move, color }, and what `badge` puts on a
-  // square, { square, sign, name }, or null.
+  // The arrow that `point` draws, { move, color }, or null, and the signs that
+  // `badge` has put on squares.
   #pointed = null;
-  #badge = null;
+  #badges = [];
+  #arrowsEl = svgElement("g", {});
+  #badgesEl = svgElement("g", {});
   #drag = null;
 
   // `board`, `marks` and `chooser` are the elements for the squares, for the
@@ -68,6 +70,7 @@ export class Board {
   constructor({ board, marks, chooser }, onMove) {
     this.#el = board;
     this.#marksEl = marks;
+    marks.append(this.#arrowsEl, this.#badgesEl);
     this.#chooser = chooser;
     this.#onMove = onMove;
     board.addEventListener("pointerdown", (event) => this.#pointerDown(event));
@@ -99,11 +102,11 @@ export class Board {
     if (orientation !== this.#orientation) {
       this.#orientation = orientation;
       this.#build();
+      this.badge([]);
     }
     if (isNew) {
       this.#marks = [];
       this.#pointed = null;
-      this.#badge = null;
       this.#cancelDrag();
       this.#putDown();
     }
@@ -120,11 +123,15 @@ export class Board {
     this.#drawMarks();
   }
 
-  // Puts a sign on the corner of a square, until the position changes; null
-  // removes it. `name` is a class of the style sheet.
-  badge(square, sign, name) {
-    this.#badge = square === null ? null : { square, sign, name };
-    this.#drawMarks();
+  // Puts signs on the corners of squares: { square, sign, name }, `name` being a
+  // class of the style sheet. They replace the last ones; those that were not
+  // there before pop up.
+  badge(badges) {
+    const key = ({ square, name }) => `${square} ${name}`;
+    const known = new Set(this.#badges.map(key));
+    if (badges.length === known.size && badges.every((badge) => known.has(key(badge)))) return;
+    this.#badges = badges;
+    this.#badgesEl.replaceChildren(...badges.map((badge) => this.#badgeElement(badge, !known.has(key(badge)))));
   }
 
   // Squares
@@ -439,20 +446,21 @@ export class Board {
     }
     shown.push(...this.#marks);
     if (this.#marking && this.#marking.to !== null) shown.push(this.#marking);
-    const elements = shown.map((mark) => this.#markElement(mark));
-    if (this.#badge) elements.push(this.#badgeElement(this.#badge));
-    this.#marksEl.replaceChildren(...elements);
+    this.#arrowsEl.replaceChildren(...shown.map((mark) => this.#markElement(mark)));
   }
 
-  #badgeElement({ square, sign, name }) {
+  #badgeElement({ square, sign, name }, isNew) {
     const [col, row] = this.#place(square);
     // Not over the edge of the board.
     const [cx, cy] = [Math.min(col + 0.92, 7.78), Math.max(row + 0.08, 0.22)];
     // Drawn a hundred times as large, since tiny letters come out badly.
     const group = svgElement("g", { class: `badge ${name}`, transform: `translate(${cx} ${cy}) scale(0.01)` });
+    const disc = svgElement("g", { class: isNew ? "disc new" : "disc" });
     const text = svgElement("text", { "text-anchor": "middle", "dominant-baseline": "central" });
     text.textContent = sign;
-    group.append(svgElement("circle", { r: 21 }), text);
+    disc.append(svgElement("circle", { r: 21 }), text);
+    if (isNew) group.append(svgElement("circle", { class: "burst", r: 21 }));
+    group.append(disc);
     return group;
   }
 

@@ -20,9 +20,10 @@ import { Library } from "./library.js";
 import { MoveList } from "./moves.js";
 import { pgnDate, writePgn } from "./pgn.js";
 import { SIGNS, drawCard, drawSummary } from "./report.js";
-import { Reviewer, colorOf, isMistake, summarize, unpackReview } from "./review.js";
+import { Reviewer, colorOf, isMistake, packReview, summarize, unpackReview } from "./review.js";
 import { finalScore, verdict } from "./score.js";
 import { detailsOf, drawGames, nameOf } from "./shelf.js";
+import { Speaker } from "./sound.js";
 import { openStores } from "./stores.js";
 import { Study } from "./study.js";
 import { Trainer } from "./trainer.js";
@@ -38,10 +39,14 @@ const LINES = 3;
 const SHELF = 60;
 // A game that is given up for a new one is kept if it has come this far.
 const WORTH_KEEPING = 10;
+// Fishrod answers only once the player has seen the sign on their own move:
+// it waits this long for the move to be judged, and then for it to be seen.
+const JUDGING_MS = 1000;
+const SEEING_MS = 700;
 
 const $ = (id) => document.getElementById(id);
 
-const game = new Game(new Engine(), onGameChange);
+const game = new Game(new Engine(), onGameChange, { pause: pauseForSigns });
 // Everything else has engines of its own, so that it never gets in the way of
 // the game. One knows the rules and always answers at once; the others search.
 // Each only starts when it is needed.
@@ -63,6 +68,7 @@ const lineList = new LineList($("lines"), LINES, (from, line, count) => {
   study.walk(from, line, count);
 });
 const graph = new Graph($("graph"), (node) => study.go(node));
+const speaker = new Speaker();
 const importer = new Importer($("import-dialog"), {
   rules,
   names: knownNames,
@@ -77,14 +83,22 @@ let opened = null;
 
 // What the engine shows: the evaluation bar, an arrow for the best move, and
 // its best lines. While playing that is only for those who ask, and once a
-// game has been reviewed there is something better to read than lines.
+// game has been reviewed there is something better to read than lines. The
+// signs on moves say what a move was worth once it has been made, and a
+// brilliant one can be heard.
 const help = {
-  play: { bar: false, arrow: false, lines: false },
+  play: { bar: false, arrow: false, lines: false, signs: true, sound: true },
   study: { bar: true, arrow: true, lines: true },
   review: { bar: true, arrow: true, lines: false },
 };
 const NO_HELP = Object.freeze({ bar: false, arrow: false, lines: false });
-const toggles = { bar: $("toggle-bar"), arrow: $("toggle-arrow"), lines: $("toggle-lines") };
+const toggles = {
+  bar: $("toggle-bar"),
+  arrow: $("toggle-arrow"),
+  lines: $("toggle-lines"),
+  signs: $("toggle-signs"),
+  sound: $("toggle-sound"),
+};
 // The review of the game being studied, as soon as there is one.
 let summary = null;
 const currentHelp = () => help[view === "study" && summary ? "review" : view] ?? NO_HELP;
@@ -137,6 +151,7 @@ function onGameChange({ moved = null, ended = false }) {
   study.follow(game.moves, game.settled ? game.position : null);
   if (view === "play") renderMove(moved, animate || game.isPlayersTurn);
   else render();
+  if (moved !== null && game.settled) judgeMove(study.playing.end);
   if (game.failure) console.error(game.failure);
   save();
   if (game.isOver && (ended || !library.games.has(game.id))) keep(played());
@@ -152,7 +167,7 @@ function onStudyChange({ moved = null, found = false }) {
 function onReviewChange() {
   if (reviewer.failure) console.error(reviewer.failure);
   rest();
-  if (view === "study" || view === "games") drawSoon(render);
+  if (view !== "drill") drawSoon(render);
 }
 
 function onTrainerChange({ moved }) {
@@ -163,6 +178,66 @@ function onTrainerChange({ moved }) {
 // One search at a time is enough, and none while nobody is looking.
 function rest() {
   study.rest(document.hidden || reviewer.progress !== null);
+}
+
+// Signs on the moves while playing
+
+// Every move is judged as soon as it has been made, one after the other. Until
+// that is done, what it seems to be worth may still change.
+let judged = Promise.resolve();
+let judging = null;
+function judgeMove(node) {
+  const tree = study.playing;
+  const judge = async () => {
+    const isWanted = view === "play" && (help.play.signs || help.play.sound);
+    if (!isWanted || tree !== study.playing || !node.parent || node.verdict) return;
+    judging = node;
+    await reviewer.follow(tree, node, game.player);
+    judging = null;
+    save();
+    drawSoon(render);
+    if (help.play.sound && node.verdict?.label === "brilliant") speaker.brilliant();
+  };
+  // Fishrod's answers wait for this, so it must not fail.
+  judged = judged.then(judge).catch((error) => console.error(error));
+}
+
+// The same for the last move of either side, if that has not been done.
+function judgeLast() {
+  const { end } = study.playing;
+  if (end.parent) judgeMove(end.parent);
+  judgeMove(end);
+}
+
+// What the sign on a move says while playing: only what is worth a sign, and
+// of Fishrod's moves only the brilliant ones. Its mistakes are the player's to
+// find.
+function labelInPlay(node) {
+  const label = help.play.signs && node !== judging ? node.verdict?.label : null;
+  if (!label || ["best", "excellent", "good"].includes(label)) return null;
+  return label === "brilliant" || colorOf(node) === game.player ? label : null;
+}
+
+// The signs on the board while playing: on the last move of either side, as
+// long as its piece is still there.
+function signsInPlay() {
+  const { end } = study.playing;
+  return [end, end.parent].flatMap((node) => {
+    const label = node?.move ? labelInPlay(node) : null;
+    if (!label) return [];
+    const square = toSquare(node.move);
+    const isThere = game.position.board[square]?.[0] === colorOf(node);
+    return isThere ? [{ square, sign: SIGNS[label], name: label }] : [];
+  });
+}
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// How long Fishrod takes at least to answer the move just made.
+async function pauseForSigns(ms) {
+  const { end } = study.playing;
+  await Promise.all([wait(ms), Promise.race([judged, wait(JUDGING_MS)])]);
+  if (view === "play" && labelInPlay(end)) await wait(SEEING_MS);
 }
 
 // Views
@@ -188,6 +263,8 @@ function showView(next, open = () => study.isOpen || study.open()) {
   else if (study.isOpen && next === "play") study.close();
   if (next === "drill") trainer.open();
   applyHelp();
+  // The game may have gone on in the meantime.
+  if (next === "play") judgeLast();
 }
 
 // The moves of a game of the library, with what is known about them.
@@ -212,7 +289,7 @@ function applyHelp() {
   document.documentElement.classList.toggle("with-bar", bar);
   $("bar").hidden = !bar;
   $("lines").hidden = !lines;
-  for (const [name, button] of Object.entries(toggles)) button.setAttribute("aria-pressed", String(shown[name]));
+  for (const [name, button] of Object.entries(toggles)) button.setAttribute("aria-pressed", String(Boolean(shown[name])));
   study.look(lines ? LINES : bar || arrow ? 1 : 0);
   render();
 }
@@ -355,7 +432,8 @@ function renderMoves() {
   const isStudy = view === "study";
   const { tree, at } = study;
   const playing = game.player === "w" ? "İlk hamle senin." : "İlk hamle Fishrod'un.";
-  moveList.show(tree, at, { isOpen: isStudy, hint: isStudy ? "Tahtada bir hamle dene." : playing });
+  const labelOf = isStudy ? (node) => node.verdict?.label ?? null : labelInPlay;
+  moveList.show(tree, at, { isOpen: isStudy, hint: isStudy ? "Tahtada bir hamle dene." : playing, labelOf });
 
   $("take-back").disabled = !game.canTakeBack;
   $("resign").disabled = !game.canResign || game.failure !== null;
@@ -485,25 +563,28 @@ function renderFindings() {
 // The arrows and signs that are not the player's own.
 function renderMarks(arrow, known) {
   if (view === "drill") {
-    const { exercise, state, isHinted } = trainer;
+    const { exercise, state, isHinted, last } = trainer;
     const best = exercise?.why.best.uci[0] ?? null;
     if (state === "shown") board.point(best, "better");
-    if (state === "asking" && isHinted) board.badge(fromSquare(best), "?", "only");
-    if (state === "solved") board.badge(toSquare(trainer.last), SIGNS.best, "best");
+    const badges = [];
+    if (state === "asking" && isHinted) badges.push({ square: fromSquare(best), sign: "?", name: "only" });
+    if (state === "solved") badges.push({ square: toSquare(last), sign: SIGNS.best, name: "best" });
+    board.badge(badges);
     return;
   }
   const { at, shown } = study;
-  if (view === "study" && at.verdict && at === shown) {
-    const { label } = at.verdict;
-    board.badge(SIGNS[label] ? toSquare(at.move) : null, SIGNS[label], label);
-    if (isMistake(at)) {
-      board.point(arrow ? at.parent.checked.uci[0] : null, "better");
-      return;
-    }
-  }
   // While playing it is help for the player's own moves.
   const canPoint = arrow && (view === "study" || game.canMove);
-  board.point(canPoint ? known[0]?.uci[0] ?? null : null);
+  const next = canPoint ? known[0]?.uci[0] ?? null : null;
+  if (view !== "study") {
+    board.badge(view === "play" ? signsInPlay() : []);
+    board.point(next);
+    return;
+  }
+  const label = at === shown ? at.verdict?.label : null;
+  board.badge(SIGNS[label] ? [{ square: toSquare(at.move), sign: SIGNS[label], name: label }] : []);
+  if (label && isMistake(at)) board.point(arrow ? at.parent.checked.uci[0] : null, "better");
+  else board.point(next);
 }
 
 const isHelping = () => Object.values(currentHelp()).some(Boolean);
@@ -573,7 +654,7 @@ function resultTexts() {
 // Saving: everything survives closing the page.
 
 function save() {
-  store(STORAGE_KEY, { ...game.save(), orientation: orientations.play });
+  store(STORAGE_KEY, { ...game.save(), orientation: orientations.play, review: packReview(study.playing) });
 }
 
 function store(key, value) {
@@ -779,7 +860,15 @@ function bind() {
       shown[name] = !shown[name];
       store(HELP_KEY, help);
       applyHelp();
+      if (name === "signs") judgeLast();
+      if (name === "sound" && shown.sound) {
+        speaker.unlock();
+        speaker.brilliant();
+      }
     });
+  }
+  for (const type of Speaker.EVENTS) {
+    document.addEventListener(type, () => help.play.sound && speaker.unlock(), { capture: true });
   }
   onClick("first", () => study.first());
   onClick("previous", () => study.previous());
@@ -887,6 +976,7 @@ const last = stored(STORAGE_KEY);
 orientations.play = last?.orientation === "b" ? "b" : "w";
 resumeHelp();
 game.resume(last);
+if (last?.review) unpackReview(study.playing, last.review, game.player);
 showView("play");
 resumeLibrary().catch(onStoreFailure);
 keepOffline().catch((error) => console.warn("Service worker:", error));

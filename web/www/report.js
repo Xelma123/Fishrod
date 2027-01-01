@@ -8,11 +8,11 @@ import { scoreText } from "./score.js";
 import { LABEL_NAMES, verdictText } from "./words.js";
 
 // The usual signs of chess books, where there are any.
-export const SIGNS = { only: "!", best: "✓", inaccuracy: "?!", mistake: "?", blunder: "??" };
+export const SIGNS = { brilliant: "!!", only: "!", best: "✓", inaccuracy: "?!", mistake: "?", blunder: "??" };
 const ACCURACY_HINT =
   "Doğruluk: hamlelerin en iyi hamlelere ne kadar yakın olduğu. Ölçen Fishrod olduğu için kendi yüzdesi olduğundan yüksek çıkar.";
 // The labels that the summary counts.
-const COUNTED = ["inaccuracy", "mistake", "blunder"];
+const COUNTED = ["brilliant", "inaccuracy", "mistake", "blunder"];
 
 // A label's sign in its color.
 export function signOf(label) {

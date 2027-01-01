@@ -43,6 +43,7 @@ const FILES = [
   "review.js",
   "score.js",
   "shelf.js",
+  "sound.js",
   "stores.js",
   "study.js",
   "trainer.js",

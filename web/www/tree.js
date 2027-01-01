@@ -4,9 +4,9 @@
 // stands for the starting position. `ply` counts the moves of both sides, so
 // that white's are odd. `played` marks the moves of the game itself; its next
 // move is always the first child. `position` and `found` are what the engine
-// says about the position after the move (see study.js); `checked`, `verdict`
-// and `why` come from a review of the game (see review.js). All are null until
-// they are known.
+// says about the position after the move (see study.js); `checked`, `verdict`,
+// `why` and `offer` come from a review of the game (see review.js). All are
+// null until they are known.
 
 import { plyOf } from "./chess.js";
 
@@ -22,6 +22,7 @@ const node = (parent, ply, move = null, san = null) => ({
   checked: null,
   verdict: null,
   why: null,
+  offer: null,
 });
 
 export class MoveTree {

@@ -143,6 +143,43 @@ pub fn explain(
     }
 }
 
+/// How many pawns' worth of material `mv`, a legal move in `pos`, offers of its
+/// own accord: what the opponent can win by taking a piece, less what the move
+/// itself has taken. Only the exchange on that piece's square counts, since
+/// what else the opponent would lose by it is the point of a sacrifice. A piece
+/// that no move could have saved is no offer, nor are pawns. Whether it is any
+/// good is for the search to say.
+pub fn sacrifice(pos: &Position, mv: Move) -> i32 {
+    // The best that the opponent can take after a move, and what it wins.
+    let best_capture = |after: &Position| {
+        let captures = legal_captures(after);
+        let worth = captures
+            .iter()
+            .map(|&capture| (see(after, capture), capture));
+        worth.max_by_key(|&(gain, _)| gain)
+    };
+    let costs = |mv: Move| {
+        let after = pos.make_move(mv);
+        let lost = best_capture(&after).map_or(0, |(gain, _)| gain.max(0));
+        // What the move itself has won, for the side that makes it.
+        let taken = -balance(&after) - balance(pos);
+        lost / 100 - taken
+    };
+    let after = pos.make_move(mv);
+    let victim = best_capture(&after).and_then(|(_, capture)| captured(&after, capture));
+    let given = costs(mv);
+    // A pawn that is taken as soon as it has promoted was still only a pawn.
+    let is_promoted = matches!(mv.kind(), MoveKind::Promotion(_));
+    let is_piece = victim.is_some_and(|(piece, square)| {
+        piece != PieceType::Pawn && !(is_promoted && square == mv.to())
+    });
+    if given <= 0 || !is_piece {
+        return 0;
+    }
+    let least = legal_moves(pos).iter().map(|&other| costs(other)).min();
+    given - least.map_or(0, |least| least.max(0))
+}
+
 /// The best line in the position of `game`. The search often knows only its
 /// beginning, so it is asked again from there on.
 fn best_line(game: &Game, nodes: u64, tt: &TranspositionTable, state: &mut SearchState) -> Line {
@@ -718,6 +755,37 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn sacrifices() {
+        let offer = |game: &Game, text: &str| {
+            sacrifice(game.position(), parse_san(game.position(), text).unwrap())
+        };
+        // Morphy's in the opera: a knight for two pawns, and the queen for
+        // nothing but mate. The rook between them is taken back.
+        let text = "e4 e5 Nf3 d6 d4 Bg4 dxe5 Bxf3 Qxf3 dxe5 Bc4 Nf6 Qb3 Qe7 Nc3 c6 Bg5 b5";
+        assert_eq!(offer(&game(text), "Nxb5"), 1);
+        assert_eq!(offer(&game(text), "Be2"), 0);
+        let text = format!("{text} Nxb5 cxb5 Bxb5+ Nbd7 O-O-O Rd8");
+        assert_eq!(offer(&game(&text), "Rxd7"), 0);
+        let text = format!("{text} Rxd7 Rxd7 Rd1 Qe6 Bxd7+ Nxd7");
+        assert_eq!(offer(&game(&text), "Qb8+"), 9);
+        // Légal's: the queen for a pawn, at least to those who take it.
+        let text = "e4 e5 Nf3 d6 Bc4 Bg4 Nc3 g6";
+        assert_eq!(offer(&game(text), "Nxe5"), 5);
+        // An even trade, a pawn offered, and a piece taken for free are none.
+        assert_eq!(offer(&game("e4 e5 Nf3 Nc6 Bb5 a6"), "Bxc6"), 0);
+        assert_eq!(offer(&game("e4 e5"), "f4"), 0);
+        assert_eq!(offer(&game("e4 e5 Nf3 Nc6 Nd4"), "Nxd4"), 0);
+        let fen = "1r5k/P7/8/8/8/8/8/K7 w - - 0 1";
+        let pawn = Game::new(Position::from_fen(fen).unwrap());
+        assert_eq!(offer(&pawn, "a8=Q"), 0);
+        // The bishop is lost whatever white does, so giving it up for a pawn is
+        // the best of it and no offer.
+        let fen = "6k1/8/p2p4/1p6/2p5/1B6/P1P5/6K1 w - - 0 1";
+        let trapped = Game::new(Position::from_fen(fen).unwrap());
+        assert_eq!(offer(&trapped, "Bxc4"), 0);
     }
 
     #[test]

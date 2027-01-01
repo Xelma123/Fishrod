@@ -44,6 +44,8 @@
 //!     `back-rank`, `smothered` or `other`, with pieces as `N` or, on their
 //!     squares, `Nf3`,
 //!   - `cause <c>` for some captures: `moved`, `ignored` or `uncovered`.
+//! - `sacrifice <game>`: how many pawns' worth of material the last move of the
+//!   game offers of its own accord (see `fishrod::review::sacrifice`).
 //! - `pgn <text>`: the games in the text of a PGN file. Answer, for each game:
 //!   `game <result>`, then a `tag <name> <value>` for every tag, `fen <fen>` if
 //!   the game has another start than the usual one, `moves <moves>`, `san
@@ -68,7 +70,7 @@ use fishrod::movegen::legal_moves;
 use fishrod::notation::{parse_move, san};
 use fishrod::pgn;
 use fishrod::play::{Style, think_limits};
-use fishrod::review::{Cause, Line, Man, Reason, Tactic, explain};
+use fishrod::review::{Cause, Line, Man, Reason, Tactic, explain, sacrifice};
 use fishrod::search::{Limits, Report, SearchState, TranspositionTable, mate_in, search};
 use fishrod::types::{Color, Move, PieceType};
 
@@ -160,6 +162,14 @@ fn run(command: &str, tell: impl FnMut(&str)) -> Result<String, String> {
             let played = parse_move(game.position(), played, false)
                 .ok_or_else(|| format!("illegal or unknown move '{played}'"))?;
             Ok(describe_mistake(&game, played, nodes))
+        }
+        "sacrifice" => {
+            let game = read_game(words)?;
+            let (&last, earlier) = game.moves().split_last().ok_or("no move has been made")?;
+            let before = earlier
+                .iter()
+                .fold(*game.start(), |pos, &mv| pos.make_move(mv));
+            Ok(sacrifice(&before, last).to_string())
         }
         "pgn" => Ok(pgn::read(args).iter().map(describe_pgn).collect()),
         "newgame" => {
@@ -547,6 +557,14 @@ mod tests {
         run("analyse 1 0 100").unwrap();
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(run("analyse 1 1000").is_err());
+    }
+
+    #[test]
+    fn sacrifices_are_measured() {
+        // The knight takes a pawn that is defended twice.
+        assert_eq!(run("sacrifice e2e4 e7e5 g1f3 b8c6 f3e5").unwrap(), "2");
+        assert_eq!(run("sacrifice e2e4 e7e5 g1f3").unwrap(), "0");
+        assert!(run("sacrifice").is_err());
     }
 
     #[test]

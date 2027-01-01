@@ -267,6 +267,9 @@ test("what a review has seen need not be looked at again", async () => {
   for (const node of study.tree.game) node.checked = { chances: 50 };
   study.open();
   await rules.answer();
+  // The moves judged while playing are no review of the game.
+  assert.equal(searcher.commands.at(-1), "analyse 1 0 20000 e2e4 e7e5");
+  for (const node of study.tree.game) node.verdict = { loss: 0, label: "best" };
   const { length } = searcher.requests;
   study.previous();
   await settle();

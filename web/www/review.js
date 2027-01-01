@@ -13,6 +13,7 @@
 //   after the second best move or null; without a score the game is over.
 //   `isSure` says that it was more than a glance.
 // - `why`, for the moves that got a longer look: see `parseExplanation`.
+// - `offer`, how many pawns' worth of material the move offers as a sacrifice.
 // - `verdict`, about the move itself: { loss, label }.
 
 import { gameWords, parseExplanation, parseLine } from "./analysis.js";
@@ -43,25 +44,44 @@ const LABELS = [
 // How much worse the second best move has to be for the best one to have been
 // the only one.
 const ONLY = 15;
+// A brilliant move offers a piece because nothing else is as good: it is worth
+// this much more than any other move, to a side that is not lost with it and
+// was not won without it, in percent. So the famous sacrifices pass, and a
+// weak player makes one in every six or seven games.
+const BRILLIANCE = 5;
+const LOST = 45;
+const WON = 85;
+// A sacrifice gets a longer look unless it seems to be worse than this.
+const DUBIOUS = 10;
 // How quickly the accuracy of a move falls with what it gives away.
 const ACCURACY_SCALE = 22;
 
 export const isMistake = (node) => ["inaccuracy", "mistake", "blunder"].includes(node.verdict?.label);
 export const colorOf = (node) => (node.ply % 2 === 1 ? "w" : "b");
 
+// What the color `me` is not told about the other side while they are playing:
+// it would be a hint. Only a brilliant move deserves to be known.
+const isSecret = (node, me) => colorOf(node) !== me && node.verdict?.label !== "brilliant";
+
 // Judges a move by what the engine says about the positions before and after.
 export function judge(node) {
-  const { parent, move, checked } = node;
-  const before = parent.checked;
+  const { parent, move, offer } = node;
   const ours = (chances) => (colorOf(node) === "w" ? chances : 100 - chances);
-  if (before.uci[0] === move) {
-    // Taking back on the same square is hardly ever a choice.
-    const isRecapture = parent.move?.slice(2, 4) === move.slice(2, 4);
-    const isOnly = before.second !== null && ours(before.chances) - ours(before.second) > ONLY;
-    return { loss: 0, label: isOnly && !isRecapture ? "only" : "best" };
-  }
-  const loss = Math.max(0, ours(before.chances) - ours(checked.chances));
-  return { loss, label: LABELS.find(([least]) => loss >= least)[1] };
+  const [before, after] = [ours(parent.checked.chances), ours(node.checked.chances)];
+  const isBest = parent.checked.uci[0] === move;
+  const loss = isBest ? 0 : Math.max(0, before - after);
+  // What there was without this move, or null if there was no other.
+  const { second } = parent.checked;
+  const other = !isBest ? before : second === null ? null : ours(second);
+
+  const isSure = parent.checked.isSure && node.checked.isSure;
+  const isNeeded = other !== null && other < WON && after - other >= BRILLIANCE;
+  if (offer > 0 && isSure && isNeeded && after >= LOST) return { loss, label: "brilliant" };
+  if (!isBest) return { loss, label: LABELS.find(([least]) => loss >= least)[1] };
+  // Taking back on the same square is hardly ever a choice.
+  const isRecapture = parent.move?.slice(2, 4) === move.slice(2, 4);
+  const isOnly = other !== null && before - other > ONLY;
+  return { loss, label: isOnly && !isRecapture ? "only" : "best" };
 }
 
 // How accurately someone has played, in percent, given what their moves gave
@@ -95,20 +115,24 @@ const KEPT_MOVES = 8;
 // What a review has found out about the game of `tree`, to be stored with it.
 export function packReview(tree) {
   const cut = ({ uci, san, ...rest }) => ({ ...rest, uci: uci.slice(0, KEPT_MOVES), san: san.slice(0, KEPT_MOVES) });
-  return [tree.root, ...tree.game].map(({ checked, why }) => ({
+  return [tree.root, ...tree.game].map(({ checked, why, offer }) => ({
+    offer,
     checked: checked && cut(checked),
     why: why && { ...why, best: cut(why.best), played: cut(why.played) },
   }));
 }
 
-// Puts it back on the nodes of the same game.
-export function unpackReview(tree, packed) {
+// Puts it back on the nodes of the same game, as far as it goes. If `me` is
+// still playing that game, without what is not for them to know.
+export function unpackReview(tree, packed, me = null) {
   [tree.root, ...tree.game].forEach((node, i) => {
     node.checked = packed[i]?.checked ?? null;
     node.why = packed[i]?.why ?? null;
+    node.offer = packed[i]?.offer ?? null;
   });
-  if (tree.root.checked && tree.game.every(({ checked }) => checked)) {
-    for (const node of tree.game) node.verdict = judge(node);
+  for (const node of tree.game) {
+    node.verdict = node.parent.checked && node.checked ? judge(node) : null;
+    if (me && isSecret(node, me)) node.verdict = null;
   }
 }
 
@@ -132,6 +156,33 @@ export class Reviewer {
   // The mistakes of the color `first` are explained first. Returns whether it
   // has come to the end.
   async review(tree, first = "w") {
+    // The game may go on in the meantime; that is for another time.
+    const isDone = await this.#run(tree, tree.game, { first });
+    // The engine is not needed any more, and it takes up memory.
+    if (isDone) this.#engine.restart();
+    return isDone;
+  }
+
+  // Judges a move of the game that `me` is still playing, right after it. What
+  // is not for them to know gets no verdict, nor does a move that it could not
+  // finish with.
+  async follow(tree, node, me) {
+    if (node.verdict || !tree.has(node)) return;
+    const isDone = await this.#run(tree, [node], { first: me, isHurried: colorOf(node) !== me });
+    if (!isDone || isSecret(node, me)) node.verdict = null;
+    // The game goes on without it all the same.
+    this.failure = null;
+  }
+
+  stop() {
+    if (!this.#task) return;
+    this.#task = null;
+    this.progress = null;
+    this.#engine.restart();
+  }
+
+  // Judges `moves`. In a hurry it does not explain mistakes.
+  async #run(tree, moves, { first, isHurried = false }) {
     this.stop();
     const task = {};
     this.#task = task;
@@ -144,31 +195,20 @@ export class Reviewer {
       return answer;
     };
     try {
-      // The game may go on in the meantime; that is for another time.
-      const { game } = tree;
-      await this.#glance(tree, game, ask);
-      await this.#lookAgain(tree, game, first, ask);
+      await this.#glance(tree, moves, ask);
+      await this.#lookAgain(tree, moves, { first, isHurried }, ask);
     } catch (error) {
       if (task !== this.#task) return false;
       this.failure = error;
     }
     this.#task = null;
     this.progress = null;
-    // It is not needed any more, and it takes up memory.
-    this.#engine.restart();
     this.#tell();
     return this.failure === null;
   }
 
-  stop() {
-    if (!this.#task) return;
-    this.#task = null;
-    this.progress = null;
-    this.#engine.restart();
-  }
-
-  async #glance(tree, game, ask) {
-    const positions = [tree.root, ...game];
+  async #glance(tree, moves, ask) {
+    const positions = [...new Set(moves.flatMap((node) => [node.parent, node]))];
     const nodes = Math.round(Math.min(GLANCE_MAX, Math.max(GLANCE_MIN, GLANCES / positions.length)));
     const rest = positions.filter(({ checked }) => !checked).reverse();
     for (const [i, node] of rest.entries()) {
@@ -176,6 +216,7 @@ export class Reviewer {
       node.checked = (isLast && (await this.#ending(tree, node, ask))) || (await this.#look(tree, node, nodes, ask));
       this.#advance((GLANCES_SHARE * (i + 1)) / rest.length);
     }
+    for (const node of moves) node.offer ??= Number(await ask(`sacrifice ${words(tree, node)}`));
   }
 
   // What to know about the last position if the game is over by the rules,
@@ -194,11 +235,12 @@ export class Reviewer {
 
   // Looks again wherever a glance was not enough. That may change what the
   // moves next to it seem to be, so it goes on until nothing is left.
-  async #lookAgain(tree, game, first, ask) {
+  async #lookAgain(tree, moves, { first, isHurried }, ask) {
     for (let done = 0; ; done++) {
-      for (const node of game) node.verdict = judge(node);
-      const doubts = game.flatMap(doubtsAbout);
-      const suspects = game.filter(({ why, verdict }) => !why && verdict.loss >= SUSPECT);
+      for (const node of moves) node.verdict = judge(node);
+      const doubts = moves.flatMap(doubtsAbout);
+      const isSuspect = ({ why, verdict }) => !isHurried && !why && verdict.loss >= SUSPECT;
+      const suspects = moves.filter(isSuspect);
       const rest = doubts.length + suspects.length;
       this.#advance(GLANCES_SHARE + ((1 - GLANCES_SHARE) * (done + 1)) / (done + 1 + rest));
       if (rest === 0) return;
@@ -224,11 +266,15 @@ export class Reviewer {
   }
 }
 
-// The positions before and after a move that contradict each other, as far as
-// they have only been glanced at: the engine's own choice cannot change much.
+// The positions before and after a move that need more than a glance: they
+// contradict each other, since the engine's own choice cannot change much, or
+// the move between them may be a brilliant sacrifice.
 function doubtsAbout(node) {
-  const { parent, move, checked } = node;
-  if (parent.checked.uci[0] !== move || Math.abs(parent.checked.chances - checked.chances) < SUSPECT) return [];
+  const { parent, move, checked, offer, verdict } = node;
+  const isOwnChoice = parent.checked.uci[0] === move;
+  const isContradiction = isOwnChoice && Math.abs(parent.checked.chances - checked.chances) >= SUSPECT;
+  const isPromising = offer > 0 && verdict.loss <= DUBIOUS;
+  if (!isContradiction && !isPromising) return [];
   return [node, parent].filter((position) => !position.checked.isSure);
 }
 
