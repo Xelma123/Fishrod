@@ -67,7 +67,7 @@ The search's own numbers, such as margins and reductions, are tuned by self-play
 
 The `web` directory holds a version of Fishrod that runs entirely in the browser: the engine compiled to WebAssembly, with a board to play against it and to learn from the games:
 
-- **Play:** against any of Fishrod's levels. The signs of chess books appear on the moves as they are made, from `??` for a blunder to `!!` for a sound sacrifice, which also rings a bell. Both can be switched off.
+- **Play:** against any of Fishrod's levels. The signs of chess books appear on the moves as they are made, from `??` for a blunder to `!!` for a sound sacrifice, which can be heard as well. Both can be switched off.
 - **Analysis:** leaf through a game and try other moves, with an evaluation bar, the best lines and an arrow for the best move, each of which can be switched on and off.
 - **Review:** the engine judges every move of a game, with an accuracy for each side, a graph of the winning chances and, for every mistake, the reason in plain words: a piece left hanging, a fork, a missed mate.
 - **Games:** finished games are kept in the browser, and games from elsewhere can be added as PGN.

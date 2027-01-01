@@ -24,6 +24,7 @@ const FILES = [
   "analysis.js",
   "app.js",
   "board.js",
+  "brilliant.m4a",
   "chess.js",
   "dom.js",
   "engine.js",

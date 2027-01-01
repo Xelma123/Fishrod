@@ -1,5 +1,9 @@
-// The sound of a brilliant move, made on the spot instead of played from a
-// file: a quick rising run of small bells that rings out at the top.
+// The sound of a brilliant move: a short recording or, if that cannot be had, a
+// quick rising run of small bells that is made on the spot.
+
+const RECORDING = "brilliant.m4a";
+// It is a quiet one.
+const RECORDING_VOLUME = 1.6;
 
 // The bells: pitch in hertz, when each is struck and how long it rings, in
 // seconds, and how loud it is.
@@ -22,8 +26,14 @@ const VOLUME = 0.38;
 const ECHO_SECONDS = 0.13;
 const ECHO_SHARE = 0.22;
 
-// Plays it in an audio context, from `start` on.
-export function playBrilliant(context, start = context.currentTime) {
+function playRecording(context, buffer) {
+  const source = new AudioBufferSourceNode(context, { buffer });
+  source.connect(new GainNode(context, { gain: RECORDING_VOLUME })).connect(context.destination);
+  source.start();
+}
+
+function playBells(context) {
+  const start = context.currentTime;
   const out = new GainNode(context, { gain: VOLUME });
   const echo = new DelayNode(context, { delayTime: ECHO_SECONDS });
   const share = new GainNode(context, { gain: ECHO_SHARE });
@@ -45,12 +55,22 @@ export function playBrilliant(context, start = context.currentTime) {
   }
 }
 
-// How long the sound takes with its echo, and how long to wait for the
-// loudspeaker to wake up, in milliseconds.
+// How long either of them takes at most, and how long to wait for the
+// loudspeaker to wake up and for the recording to arrive, in milliseconds.
 const SOUND_MS = 2500;
-const WAKING_MS = 300;
+const WAKING_MS = 500;
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The recording, ready to be played in an audio context, or null.
+async function load(context) {
+  try {
+    const response = await fetch(RECORDING);
+    return await context.decodeAudioData(await response.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
 
 // The loudspeaker. Browsers only let a page be heard once it has been touched,
 // and each has its own idea of which events show that.
@@ -58,13 +78,17 @@ export class Speaker {
   static EVENTS = ["pointerdown", "touchend", "click", "keydown"];
 
   #context = null;
+  #recording = null;
   #isUnlocked = false;
   #sleep;
 
   // To be called while such an event is being handled, every time.
   unlock() {
     if (this.#isUnlocked) return;
-    this.#context ??= new AudioContext();
+    if (!this.#context) {
+      this.#context = new AudioContext();
+      this.#recording = load(this.#context);
+    }
     const onRunning = () => {
       this.#isUnlocked = true;
       this.#sleepSoon();
@@ -76,8 +100,13 @@ export class Speaker {
     const context = this.#context;
     if (!context) return;
     clearTimeout(this.#sleep);
-    await Promise.race([context.resume(), wait(WAKING_MS)]).catch(() => {});
-    if (context.state === "running") playBrilliant(context);
+    let recording = null;
+    const isLoaded = this.#recording.then((buffer) => (recording = buffer));
+    await Promise.race([Promise.all([context.resume(), isLoaded]), wait(WAKING_MS)]).catch(() => {});
+    if (context.state === "running") {
+      if (recording) playRecording(context, recording);
+      else playBells(context);
+    }
     this.#sleepSoon();
   }
 
